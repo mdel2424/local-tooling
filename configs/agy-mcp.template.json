@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "codex-partner": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${HOME}/dev/partner-mcp",
+        "partner-mcp-codex"
+      ],
+      "disabled": false
+    }
+  }
+}
