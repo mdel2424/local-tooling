@@ -24,3 +24,13 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 | `presume --cwd-only` / `presume --native` | Restrict the search to this directory or use Pi's own picker |
 
 [Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The terminal title is `pi - <working folder>`. The Pi footer shows context and token totals, model and effort, and ChatGPT and AGY quotas when available.
+
+## `/btw` side conversations
+
+`/btw` is a separate Pi package, not installed by `apply-pi.py`. To match this workstation, check `pi list` and install the pinned package if it is missing:
+
+```sh
+pi install npm:@luxass/pi-btw@0.2.3
+```
+
+Start Pi or run `/reload`, then try `/btw <question>`.
