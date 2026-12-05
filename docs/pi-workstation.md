@@ -20,7 +20,7 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 |---|---|
 | `pi` | Start a new session in the current directory |
 | `pi -c` | Continue the latest session in the current directory |
-| `presume` | Search by session name or last sent message across projects |
+| `presume` | Search across projects by session name, summary, or last message |
 | `presume --cwd-only` / `presume --native` | Restrict the search to this directory or use Pi's own picker |
 
 [Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The Pi footer shows context and token totals, model and effort, and ChatGPT and AGY quotas when available.

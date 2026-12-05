@@ -12,7 +12,8 @@ psync pull
 ## Daily use
 
 - `pi` starts in the current directory. `pi -c` continues this directory's latest session. Both pull before opening when possible.
-- `presume` searches by session name and last sent message. Enter opens the selected session in its recorded workspace; Esc cancels without pushing. Use `--cwd-only` to limit the list or `--native` for Pi's picker. If `fzf` is unavailable, Pi's picker is used.
+- `presume` shows session name, a short summary, the last message you sent, and when work last happened. The highlighted row's full summary appears below. Enter opens it in its recorded workspace; Esc cancels without pushing. Use `--cwd-only` to limit the list or `--native` for Pi's own picker. If `fzf` is unavailable, Pi's picker is used.
+- Pi defaults unnamed interactive sessions to the working folder's name and keeps explicit `/name` values. Older sessions show an excerpt until Pi saves a summary. After a completed turn, the session model can refresh the summary in the background (at most once a minute per open session). Only short user and assistant text excerpts are sent, not tool logs or attachments. The summary is saved in the transcript and syncs with it. For excerpts only, set `PI_NO_SESSION_SUMMARY=1`.
 - The last wrapped session to exit pushes after Pi stops writing. `/quit` waits for the push; closing a Kitty tab or window leaves a detached process to finish it. See `~/.pi/agent/sessions/.git/psync-terminal-close.log` for the result. A hard kill cannot save anything Pi hasn't written to disk.
 - `psync status`, `psync pull [--stash]`, and `psync push` are for maintenance. After a network failure or machine shutdown, retry `psync push` with Pi closed. If the same session was edited on both devices, both Git versions are kept and sync stops for manual resolution.
 
