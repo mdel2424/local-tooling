@@ -20,7 +20,7 @@ The installer only fills missing settings, creates links, and copies local Codex
 | Previously | In Pi |
 | --- | --- |
 | `codex` / `csync codex` | `psync codex` opens Pi scoped to ChatGPT Codex models. `psync pi` uses Pi's configured model defaults. Both push on exit once you opt in to [private session sync](https://github.com/mdel2424/agent-context/blob/main/docs/pi-sessions.md). |
-| `cresume` / `csync resume` | `pi --resume` or `psync resume` (Tab for all sessions). `/resume` in Pi; `pi -c` continues this project. Pi restores the saved working directory. |
+| `cresume` / `csync resume` | `psync resume` searches titles and workspaces across projects with `fzf`; use `--cwd-only` to limit the list. `psync resume --native`, `pi --resume`, and Pi's `/resume` use the built-in picker (Tab for all projects). Pi restores the saved working directory. |
 | Existing Codex thread | `codex-to-pi /path/to/rollout.jsonl[.zst]`, then open the resulting path with `pi --session`. A bounded visible-chat excerpt only, not tool state; originals still open with `cresume`. |
 | ChargeSend / per-turn effort | `Shift+Tab` changes thinking for the current session without changing the default; select the desired level before Enter and switch back afterward. `pi --thinking high` sets the startup level for one invocation. No hold/release patch. |
 | Steer / queue | Enter steers while Pi is working; `Alt+Enter` queues a follow-up and `Alt+Up` restores queued text. `Ctrl+T` toggles thinking display, `Ctrl+O` tool detail. |
