@@ -25,8 +25,10 @@ Once the new links work, move a clean `~/.agent-context` checkout to Trash or to
 
 Use `/quit` on the source machine before resuming the same session on the desktop. If session sync is already set up, run `psync pull` with Pi closed. Otherwise follow the [private session sync guide](pi-sessions.md) and link the existing private Pi sessions repo. Do not copy or publish the agent directory.
 
-- `pi` starts here; `pi -c` continues the latest session here; `presume` searches across workspaces.
+- `pi` starts here; `pi -c` continues the latest session here; `presume` searches across workspaces. Alt+A hides a session locally; `presume --archived` lets you restore it with the same key.
 - The picker shows **Name · Summary · Last message · Worked on**. The highlighted entry's full summary appears below. Unnamed sessions use the working folder's name. Summaries are stored in the session and refresh in the background; set `PI_NO_SESSION_SUMMARY=1` for excerpts only.
 - `/quit` syncs when the last wrapped Pi exits. For a Kitty tab or window close, the detached worker finishes after Pi exits. If sync fails, check `.git/psync-terminal-close.log` in the sessions directory, then retry `psync push` with Pi closed.
+
+See [optional usage reports](pi-workstation.md#optional-usage-reports) for charts and model breakdowns.
 
 Verified the installer, session sync and extension tests, MCP bridge tests, and real Pi exits in Kitty using a throwaway Git remote. The summary and picker preview were also verified in Kitty with a local model fixture.

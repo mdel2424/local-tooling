@@ -22,6 +22,7 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 | `pi -c` | Continue the latest session in the current directory |
 | `presume` | Search across projects by session name, summary, or last message |
 | `presume --cwd-only` / `presume --native` | Restrict the search to this directory or use Pi's own picker |
+| `presume --archived` | Browse hidden sessions; use Alt+A to hide or restore in either view |
 
 [Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The terminal title is `π(working-folder)`. The Pi footer shows context and token totals, model and effort, and ChatGPT and AGY quotas when available.
 
@@ -36,3 +37,10 @@ pi install npm:@luxass/pi-btw@0.2.3
 ```
 
 Start Pi or run `/reload`, then try `/btw <question>`.
+
+## Optional usage reports
+
+- **Pi, including ChatGPT models used through Pi:** install [`@tmustier/pi-usage-extension`](https://www.npmjs.com/package/@tmustier/pi-usage-extension) with `pi install npm:@tmustier/pi-usage-extension@0.10.2`. Start Pi or run `/reload`, then open `/usage`. Switch between Today and This Week for charts; group by provider, model, or thinking level. The table shows input, output, and cache tokens.
+- **Pi and standalone Antigravity together:** [Tokscale](https://github.com/junhoyeo/tokscale) reads local Pi and Antigravity CLI history. After installing it separately, run `tokscale --offline --client pi,antigravity-cli`. It reports tokens by time and model, but effort attribution depends on what each client logged.
+
+These reports count recorded tokens; `/quota` and `agy usage` show remaining account quota and resets, not what each conversation consumed.

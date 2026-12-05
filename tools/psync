@@ -239,8 +239,9 @@ class Sync:
         if "--" in flags:
             pos = flags.index("--")
             flags, separator, remaining = flags[:pos], ["--"], flags[pos + 1:]
-        native, cwd_only = "--native" in flags, "--cwd-only" in flags
-        flags = [arg for arg in flags if arg not in {"--native", "--cwd-only"}]
+        native = "--native" in flags
+        picker_flags = [arg for arg in ("--cwd-only", "--archived") if arg in flags]
+        flags = pi_args_without_picker_flags(flags)
         args = flags + separator + remaining
         native_only = {"-h", "--help", "-v", "--version", "-p", "--print", "--mode", "--list-models", "--export",
                        "--no-session", "--session", "--session-id", "--fork", "--resume", "-r", "--continue", "-c"}
@@ -248,6 +249,8 @@ class Sync:
         if (native or any(flag.split("=", 1)[0] in native_only for flag in flags[1:])
                 or not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
                 or not picker.is_file() or not shutil.which("fzf")):
+            if "--archived" in picker_flags:
+                raise SyncError("`presume --archived` requires the interactive fzf picker.")
             return args, False
 
         if self.gitdir.exists():
@@ -260,8 +263,7 @@ class Sync:
                     pass
         # Don't hold the active lock while the picker is waiting for input. A different
         # wrapped Pi can finish its normal push even if this chooser is left open.
-        result = subprocess.run([sys.executable, str(picker), str(self.root), *(["--cwd-only"] if cwd_only else [])],
-                                stdout=subprocess.PIPE)
+        result = subprocess.run([sys.executable, str(picker), str(self.root), *picker_flags], stdout=subprocess.PIPE)
         if result.returncode in (1, 130, -2):
             return None, True
         if result.returncode == 0:
@@ -269,6 +271,8 @@ class Sync:
             if (chosen.parent.parent == self.root and session_id(str(chosen.relative_to(self.root)))
                     and not chosen.is_symlink() and not chosen.parent.is_symlink() and chosen.is_file()):
                 return ["--session", str(chosen), *args[1:]], True
+        if "--archived" in picker_flags:
+            raise SyncError("Could not open the fzf archive view.")
         print("psync: using Pi's built-in session picker.", file=sys.stderr)
         return args, True
 
@@ -356,7 +360,7 @@ class Sync:
 
 LAUNCH_COMMANDS = {
     "pi": "Start Pi and sync interactive sessions on exit",
-    "presume": "Pick a Pi session (--cwd-only or --native) and sync on exit",
+    "presume": "Pick a Pi session (--cwd-only, --archived, or --native) and sync on exit",
 }
 
 
@@ -373,7 +377,7 @@ def pi_binary():
 
 def pi_args_without_picker_flags(args):
     end = args.index("--") if "--" in args else len(args)
-    return [a for a in args[:end] if a not in {"--native", "--cwd-only"}] + args[end:]
+    return [a for a in args[:end] if a not in {"--native", "--cwd-only", "--archived"}] + args[end:]
 
 
 def should_sync(args):
@@ -416,7 +420,10 @@ def main():
             binary = pi_binary()
             picker = args.action == "presume"
             if not should_sync(pi_args):
-                native_args = ["--resume", *pi_args_without_picker_flags(pi_args)] if picker else pi_args
+                stripped = pi_args_without_picker_flags(pi_args) if picker else pi_args
+                if picker and pi_args.count("--archived") != stripped.count("--archived"):
+                    raise SyncError("`presume --archived` requires the interactive fzf picker and default session storage.")
+                native_args = ["--resume", *stripped] if picker else pi_args
                 os.execv(binary, [binary, *native_args])
             return sync.launch(["--resume", *pi_args] if picker else pi_args, binary, picker=picker)
         else:

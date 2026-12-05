@@ -155,7 +155,7 @@ finish()
         selected = self.repo / "--project--/2026-12-04T12-00-00-123Z_selected.jsonl"
         selected.parent.mkdir()
         selected.write_text(json.dumps(dict(type="session", version=3, id="selected", cwd=str(self.root))) + "\n")
-        self.executable("fzf", "#!/bin/sh\nprintf '0\\tselected\\0'\n")
+        self.executable("fzf", "#!/bin/sh\nprintf '\\0\\0%s\\tselected\\0' 0\n")
         self.assertEqual(self.run_terminal("presume", "--cwd-only"), 0)
         self.assertEqual(json.loads((self.root / "argv").read_text()),
                          [str(self.root), "--session", str(selected)])

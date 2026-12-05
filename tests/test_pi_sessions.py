@@ -137,7 +137,7 @@ class SyncTests(unittest.TestCase):
 import fcntl, os, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-assert sys.argv[2:] == ['--cwd-only']
+assert sys.argv[2:] == ['--cwd-only', '--archived']
 selected = root / {str(path)!r}
 assert selected.is_file(), 'pull must precede the chooser'
 with (root / '.git/psync-active.lock').open('ab') as lock:
@@ -145,7 +145,7 @@ with (root / '.git/psync-active.lock').open('ab') as lock:
 sys.stdout.buffer.write(os.fsencode(selected))
 """
         with self.fake_picker(script):
-            args, prepared = self.b.pick_resume(["--resume", "--cwd-only", "--thinking", "high"])
+            args, prepared = self.b.pick_resume(["--resume", "--cwd-only", "--archived", "--thinking", "high"])
         self.assertEqual(args, ["--session", str(self.b.root / path), "--thinking", "high"])
         self.assertTrue(prepared)
 
@@ -166,6 +166,28 @@ sys.stdout.buffer.write(os.fsencode(selected))
 
 
 class PickerTests(unittest.TestCase):
+    def test_archive_and_restore_do_not_open_or_modify_the_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sessions"
+            path = root / "--project--/2026-12-04T12-00-00-123Z_archivable.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text('{"type":"session","id":"archivable","cwd":"/project"}\n')
+            original = path.read_bytes()
+            sessions = picker.list_sessions(root)
+            accept = subprocess.CompletedProcess([], 0, b"\0alt-a\0" + b"0\tfixture\0")
+            with patch.object(picker, "choose", return_value=accept) as choose, \
+                    patch.object(picker.sys.stdout.buffer, "write") as stdout, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(picker.select_session(root, sessions), picker.CANCELLED)
+                self.assertEqual(choose.call_count, 1)
+                self.assertEqual(picker.archive_state(root), {path.name})
+                self.assertEqual(picker.select_session(root, sessions), picker.CANCELLED)
+                self.assertEqual(choose.call_count, 1)
+                self.assertEqual(picker.select_session(root, sessions, archived=True), picker.CANCELLED)
+                self.assertEqual(picker.archive_state(root), set())
+                stdout.assert_not_called()
+            self.assertTrue((root.parent / "presume-archive.sqlite3").is_file())
+            self.assertEqual(path.read_bytes(), original)
+
     def test_name_summary_last_message_and_work_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

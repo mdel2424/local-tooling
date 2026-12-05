@@ -1,6 +1,7 @@
-"""Read-only local Pi session picker used by `presume`."""
+"""Local Pi session picker with a reversible archive."""
 
 import argparse
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -8,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -181,6 +183,25 @@ def list_sessions(root, current=None):
     return sorted(sessions, key=lambda session: (-session.worked_at, session.name.casefold(), str(session.path)))
 
 
+def archive_state(root, *, change=None):
+    # The filename includes the session's creation time and ID; moving a workspace
+    # does not usually change it. Keep the index outside the synced transcripts.
+    path = root.parent / "presume-archive.sqlite3"
+    if not path.exists():
+        if change is None:
+            return set()
+        path.touch(mode=0o600, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS archive (session TEXT PRIMARY KEY NOT NULL)")
+        if change is not None:
+            name, archived = change
+            if archived:
+                db.execute("INSERT OR IGNORE INTO archive VALUES (?)", (name,))
+            else:
+                db.execute("DELETE FROM archive WHERE session = ?", (name,))
+        return {name for (name,) in db.execute("SELECT session FROM archive")}
+
+
 def relative_age(activity, now):
     minutes = int(max(0, now - activity) // 60)
     if not minutes:
@@ -210,45 +231,73 @@ def picker_rows(sessions, now, widths):
         yield f"{index}\t{row}\t{summary}\0".encode("utf-8")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path)
-    parser.add_argument("--cwd-only", action="store_true")
-    args = parser.parse_args()
-    current = os.path.realpath(os.getcwd()) if args.cwd_only else None
-    sessions = list_sessions(args.root, current)
-    if not sessions:
-        print("psync: no Pi sessions found" + (" in this workspace." if current else "."), file=sys.stderr)
-        return CANCELLED
-
+def choose(sessions, *, archived, query):
     try:
         columns = os.get_terminal_size(sys.stderr.fileno()).columns or 80
     except OSError:
         columns = 80
     widths = table_widths(columns)
     labels = table_row(PICKER_LABELS, widths)
+    action = "restore" if archived else "archive"
+    prompt = "Find archived session" if archived else "Find session"
     # Use a predictable picker: personal fzf options may include custom output or shell bindings.
     env = {k: v for k, v in os.environ.items() if k not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}}
+    return subprocess.run(
+        ["fzf", "--read0", "--print0", "--ansi", "--delimiter=\t", "--with-nth=2", "--no-sort",
+         "--layout=reverse", "--no-hscroll", "--margin=0,1", "--info=inline", "--ellipsis=…", "--pointer=▸",
+         # fzf single-quotes placeholders; printf uses a fixed format string.
+         "--preview=printf '%s\\n' {3}", "--preview-window=down:3:wrap", "--preview-label= Summary ",
+         "--expect=alt-a", "--print-query", f"--query={query}", f"--prompt={prompt} › ",
+         f"--header=Enter open  ·  Alt+A {action}  ·  Esc cancel\n{labels}"],
+        input=b"".join(picker_rows(sessions, time.time(), widths)), stdout=subprocess.PIPE, env=env,
+    )
+
+
+def select_session(root, all_sessions, *, archived=False):
+    hidden = archive_state(root)
+    query = ""
+    while sessions := [item for item in all_sessions if (item.path.name in hidden) == archived]:
+        try:
+            result = choose(sessions, archived=archived, query=query)
+        except (OSError, subprocess.SubprocessError):
+            return UNAVAILABLE
+        if result.returncode in (1, 130, -2):
+            return CANCELLED
+        if result.returncode != 0:
+            return UNAVAILABLE
+        fields = result.stdout.split(b"\0", 3)
+        if len(fields) < 3:
+            return UNAVAILABLE
+        search, key, row = fields[:3]
+        if key not in (b"", b"alt-a"):
+            return UNAVAILABLE
+        match = re.match(rb"(0|[1-9][0-9]{0,9})\t", row)
+        if not match or (index := int(match[1])) >= len(sessions):
+            return CANCELLED
+        selected = sessions[index]
+        if not key:
+            sys.stdout.buffer.write(os.fsencode(selected.path))
+            return 0
+        hidden = archive_state(root, change=(selected.path.name, not archived))
+        query = os.fsdecode(search)
+    kind = "archived" if archived else "visible"
+    hint = " Use `presume --archived` to restore hidden sessions." if not archived and hidden else ""
+    print(f"psync: no {kind} Pi sessions found.{hint}", file=sys.stderr)
+    return CANCELLED
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--cwd-only", action="store_true")
+    parser.add_argument("--archived", action="store_true")
+    args = parser.parse_args()
+    current = os.path.realpath(os.getcwd()) if args.cwd_only else None
     try:
-        result = subprocess.run(
-            ["fzf", "--read0", "--print0", "--ansi", "--delimiter=\t", "--with-nth=2", "--no-sort",
-             "--layout=reverse", "--no-hscroll", "--margin=0,1", "--info=inline", "--ellipsis=…", "--pointer=▸",
-             # fzf single-quotes placeholders; printf uses a fixed format string.
-             "--preview=printf '%s\\n' {3}", "--preview-window=down:3:wrap", "--preview-label= Summary ",
-             "--prompt=Find session › ", f"--header=Enter open  ·  Esc cancel\n{labels}"],
-            input=b"".join(picker_rows(sessions, time.time(), widths)), stdout=subprocess.PIPE, env=env,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return UNAVAILABLE
-    if result.returncode in (1, 130, -2):
+        return select_session(args.root, list_sessions(args.root, current), archived=args.archived)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"psync: cannot read or update the local archive: {exc}", file=sys.stderr)
         return CANCELLED
-    if result.returncode != 0:
-        return UNAVAILABLE
-    match = re.match(rb"(0|[1-9][0-9]{0,9})\t", result.stdout)
-    if not match or (index := int(match[1])) >= len(sessions):
-        return UNAVAILABLE
-    sys.stdout.buffer.write(os.fsencode(sessions[index].path))
-    return 0
 
 
 if __name__ == "__main__":
