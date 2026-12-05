@@ -17,7 +17,7 @@ python3 scripts/apply-pi.py --check
 
 If either checkout is missing, use the [workstation setup guide](pi-workstation.md). The installer repoints known old links but leaves unrelated files alone; resolve any reported conflicts before retiring the old checkout. In a new terminal, `command -v pi` and `command -v presume` should resolve to `~/.local/bin`. `pi --version` should still report the installed Pi release, and `pi mcp list` should show `agy-partner` connected. Use `/reload` in sessions already open on the desktop.
 
-Install the [pinned `/btw` package](pi-workstation.md#btw-side-conversations) separately if `pi list` doesn't show it.
+Install the [pinned `/btw` package](pi-workstation.md#btw-side-conversations) separately if `pi list` doesn't show it. If the `π(working-folder)` tab title still has a busy glyph in front, open Pi's `/settings` and set **Terminal progress** to `false`.
 
 Once the new links work, move a clean `~/.agent-context` checkout to Trash or to a local archive. Check for old shell aliases or links into that checkout first. Do not remove existing session archives, auth files, or trust settings as part of this migration.
 

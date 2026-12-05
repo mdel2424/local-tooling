@@ -57,7 +57,7 @@ class PiInstallTests(unittest.TestCase):
         self.assertEqual(note.read_text(), "Private local instructions")
         self.assertTrue(inputrc.read_text().startswith("set bell-style none\n"))
         self.assertEqual(json.loads(cfg.read_text()), {
-            **defaults, "defaultThinkingLevel": "high", "terminal": {"trueColor": False, "showTerminalProgress": True},
+            **defaults, "defaultThinkingLevel": "high", "terminal": {"trueColor": False, "showTerminalProgress": False},
         })
         self.assertEqual(set(json.loads(self.agy.read_text())["mcpServers"]), {"pi-partner", "unrelated"})
         self.assertNotIn("[installed]", self.invoke("--apply"))

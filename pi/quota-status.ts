@@ -207,7 +207,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
       const terminal = tui.terminal;
       const setTitle = terminal.setTitle;
       const folder = (basename(ctx.cwd) || ctx.cwd).replace(/[\p{Cc}\p{Cf}]/gu, "");
-      const setWorkspaceTitle = () => setTitle.call(terminal, `pi - ${folder}`);
+      const setWorkspaceTitle = () => setTitle.call(terminal, `π(${folder})`);
       terminal.setTitle = setWorkspaceTitle;
       setWorkspaceTitle();
       redrawFooter = () => tui.requestRender();

@@ -118,7 +118,7 @@ class Installer:
         self.json_defaults(home / ".gemini/antigravity-cli/settings.json",
                            json.loads((ROOT / "configs/agy-settings.snippet.json").read_text()))
         self.json_defaults(agent / "settings.json", {
-            "defaultThinkingLevel": "high", "terminal": {"showTerminalProgress": True},
+            "defaultThinkingLevel": "high", "terminal": {"showTerminalProgress": False},
         })
         self.json_defaults(agent / "keybindings.json", {"tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"]})
         self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")

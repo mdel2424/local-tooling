@@ -84,9 +84,9 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
   try {
     const { events, commands } = start();
     await events.session_start({}, context);
-    assert.equal(terminal.title, "pi - project");
+    assert.equal(terminal.title, "π(project)");
     terminal.setTitle("pi - Renamed session - project");
-    assert.equal(terminal.title, "pi - project");
+    assert.equal(terminal.title, "π(project)");
     await commands.quota.handler("", context);
     events.after_provider_response({ headers: headers(Date.now()) }, context);
     const wide = footer.render(120);
