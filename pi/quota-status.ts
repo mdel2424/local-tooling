@@ -162,7 +162,14 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   let nextAgy = 0;
   let agyQuery: Promise<void> | undefined;
   let agyProblem = "";
+  let working = false;
+  let refreshTitle = () => {};
   let redrawFooter = () => {};
+  const setWorking = (active: boolean) => {
+    if (working === active) return;
+    working = active;
+    refreshTitle();
+  };
   const agyEnabled = () => process.env.PI_NO_AGY_USAGE !== "1" && process.env.PI_OFFLINE !== "1";
 
   const save = (provider: Provider, update: Snapshot) => {
@@ -207,8 +214,8 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
       const terminal = tui.terminal;
       const setTitle = terminal.setTitle;
       const folder = (basename(ctx.cwd) || ctx.cwd).replace(/[\p{Cc}\p{Cf}]/gu, "");
-      const setWorkspaceTitle = () => setTitle.call(terminal, `π(${folder})`);
-      terminal.setTitle = setWorkspaceTitle;
+      const setWorkspaceTitle = () => setTitle.call(terminal, `${working ? "Π" : "π"}(${folder})`);
+      terminal.setTitle = refreshTitle = setWorkspaceTitle;
       setWorkspaceTitle();
       redrawFooter = () => tui.requestRender();
       const unsubscribe = data.onBranchChange(redrawFooter);
@@ -219,6 +226,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
         invalidate() { lastLeaf = undefined; },
         dispose() {
           if (terminal.setTitle === setWorkspaceTitle) terminal.setTitle = setTitle;
+          refreshTitle = () => {};
           unsubscribe();
           redrawFooter = () => {};
         },
@@ -320,6 +328,8 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   pi.on("provider_stream_event", ({ provider, data }, ctx) => {
     if (ctx.mode === "tui" && provider === chatgptProvider) update("chatgpt", chatgptEvent(data, Date.now()));
   });
+  pi.on("agent_start", () => setWorking(true));
+  pi.on("agent_settled", () => setWorking(false));
   pi.on("model_select", () => redrawFooter());
   pi.on("thinking_level_select", () => redrawFooter());
   pi.on("session_shutdown", async () => {

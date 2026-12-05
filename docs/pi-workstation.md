@@ -24,7 +24,7 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 | `presume --cwd-only` / `presume --native` | Restrict the search to this directory or use Pi's own picker |
 | `presume --archived` | Browse hidden sessions; use Alt+A to hide or restore in either view |
 
-[Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The terminal title is `π(working-folder)`. The Pi footer shows context and token totals, model and effort, and ChatGPT and AGY quotas when available.
+[Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The terminal title is `π(working-folder)` when idle and `Π(working-folder)` while Pi is working. The Pi footer shows context and token totals, model and effort, and ChatGPT and AGY quotas when available.
 
 Fresh installs leave terminal progress off. If Kitty still shows a busy glyph before the title on an existing install, set **Terminal progress** to `false` in Pi's `/settings`.
 
