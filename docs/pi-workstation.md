@@ -1,0 +1,26 @@
+# Pi workstation setup
+
+Install Pi, Python 3, Git, and `fzf`. Sign in to your preferred model provider with Pi. Clone this repo and, for bidirectional Antigravity review, `partner-mcp` (with `agy` and `uv` installed):
+
+```sh
+git clone https://github.com/mdel2424/local-tooling.git ~/dev/local-tooling
+git clone https://github.com/mdel2424/partner-mcp.git ~/dev/partner-mcp
+cd ~/dev/local-tooling
+python3 scripts/apply-pi.py --dry-run
+python3 scripts/apply-pi.py --apply
+python3 scripts/apply-pi.py --check
+pi mcp list
+```
+
+Put `~/.local/bin` first on `PATH` and open a new shell (or run `hash -r` after correcting `PATH` in Bash). `command -v pi` should report `~/.local/bin/pi`. The launcher leaves Pi's managed executable alone and supports alternate installs via `PSYNC_PI_BIN=/path/to/pi`. If an update replaces the installed symlink, rerun the installer.
+
+The installer fills missing settings, links shared skills, and adds Readline bindings. It keeps personal Pi instructions and settings intact and backs up JSON before editing. Install external skills such as `design-taste-frontend` separately. Keep the default model or change it with `/model`.
+
+| Command | What it does |
+|---|---|
+| `pi` | Start a new session in the current directory |
+| `pi -c` | Continue the latest session in the current directory |
+| `presume` | Search by session name or last sent message across projects |
+| `presume --cwd-only` / `presume --native` | Restrict the search to this directory or use Pi's own picker |
+
+[Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The Pi footer shows context and token totals, model and effort, and ChatGPT and AGY quotas when available.

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Install the portable Pi setup without overwriting existing preferences or Codex files."""
+"""Install the portable Pi and Antigravity setup without overwriting existing preferences."""
 
 import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,13 +30,21 @@ class Installer:
         else:
             self.report("plan" if self.mode == "dry-run" else "missing", path)
 
-    def link(self, source, path):
-        if path.is_symlink() and path.resolve() == source.resolve() and source.exists():
+    def link(self, source, path, *, replace=None):
+        current = path.resolve() if path.is_symlink() else None
+        if not source.exists():
+            self.report("skip", path, f"source not installed: {source}")
+        elif current == source.resolve():
             self.report("ok", path)
+        elif replace is not None and current == replace.resolve():
+            def relink():
+                with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                    link = Path(tmp) / path.name
+                    link.symlink_to(source, target_is_directory=source.is_dir())
+                    os.replace(link, path)
+            self.add(path, relink)
         elif path.exists() or path.is_symlink():
             self.report("conflict", path, "existing entry kept")
-        elif not source.exists():
-            self.report("skip", path, f"source not installed: {source}")
         else:
             self.add(path, lambda: path.symlink_to(source, target_is_directory=source.is_dir()))
 
@@ -84,47 +91,47 @@ class Installer:
 
         self.add(path, write)
 
-    def copy_personal_context(self):
-        source = self.home / ".codex/AGENTS.md"
-        target = self.agent / "AGENTS.md"
-        if any((self.agent / name).exists() for name in ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")) or target.is_symlink():
-            self.report("kept", target, "Pi instructions already exist")
-        elif source.is_file():
-            old = self.home / ".codex/skills/design-taste-frontend/SKILL.md"
-            body = source.read_text().replace(f"`{old}`", "the installed `design-taste-frontend` skill's `SKILL.md`")
-            self.add(target, lambda: target.write_text(body))
-        else:
-            self.report("skip", target, "copy personal instructions from your other machine if needed")
+    def merge_inputrc(self, path):
+        if path.is_symlink():
+            self.report("kept", path, "custom Readline config symlink")
+            return
+        text = path.read_text() if path.exists() else ""
+        wanted = (ROOT / "configs/inputrc").read_text().splitlines()
+        missing = [line for line in wanted if line and line not in text.splitlines()]
+        if not missing:
+            self.report("ok", path)
+            return
 
-    def install(self):
+        def append():
+            with path.open("a") as stream:
+                stream.write(("\n" if text and not text.endswith("\n") else "") + "\n".join(missing) + "\n")
+
+        self.add(path, append)
+
+    def install(self, *, desktop=False):
         home, agent = self.home, self.agent
+        local_bin = home / ".local/bin"
+        self.link(ROOT / "bin/agy-statusline.py", local_bin / "agy-statusline.py")
+        if desktop or Path("/usr/bin/chatgpt").is_file():
+            self.link(ROOT / "bin/chatgpt-desktop-launcher", local_bin / "chatgpt-desktop-launcher")
+        self.merge_inputrc(home / ".inputrc")
+        self.json_defaults(home / ".gemini/antigravity-cli/settings.json",
+                           json.loads((ROOT / "configs/agy-settings.snippet.json").read_text()))
         self.json_defaults(agent / "settings.json", {
             "defaultThinkingLevel": "high", "terminal": {"showTerminalProgress": True},
         })
         self.json_defaults(agent / "keybindings.json", {"tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"]})
-        self.copy_personal_context()
-        for name in ("design-taste-frontend", "diagram-design"):
-            target = agent / "skills" / name
-            source = home / ".codex/skills" / name
-            if (target / "SKILL.md").is_file():
-                self.report("ok", target)
-            elif target.exists() or target.is_symlink():
-                self.report("conflict", target, "existing path kept")
-            elif (home / ".agents/skills" / name / "SKILL.md").is_file():
-                self.report("ok", home / ".agents/skills" / name)
-            elif (source / "SKILL.md").is_file():
-                self.add(target, lambda: shutil.copytree(source, target))
-            else:
-                self.report("skip", target, "install this external skill from its original source or restore your copy")
         self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")
         self.link(ROOT / "skills/agy-partner", agent / "skills/agy-partner")
         self.link(ROOT / "skills/document-workflows", agent / "skills/document-workflows")
         for extension in ("pi-workflow.ts", "quota-status.ts"):
             self.link(ROOT / "pi" / extension, agent / "extensions" / extension)
         self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
-        for name in ("psync", "codex-to-pi"):
-            self.link(home / ".agent-context/tools" / name, home / ".local/bin" / name)
-        self.link(home / ".agent-context/skills/pi-sync-setup", agent / "skills/pi-sync-setup")
+        self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")
+        self.link(ROOT / "tools/psync", local_bin / "presume")
+        self.link(ROOT / "tools/psync", local_bin / "psync", replace=home / ".agent-context/tools/psync")
+        self.link(ROOT / "skills/pi-sync-setup", agent / "skills/pi-sync-setup",
+                  replace=home / ".agent-context/skills/pi-sync-setup")
 
         partner = home / "dev/partner-mcp"
         if (partner / "pyproject.toml").is_file():
@@ -149,9 +156,10 @@ def main():
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--dry-run", action="store_true")
     parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument("--include-desktop-launcher", action="store_true", help="Also link the optional desktop launcher")
     args = parser.parse_args()
     installer = Installer(args.home.resolve(), "apply" if args.apply else "dry-run" if args.dry_run else "check")
-    installer.install()
+    installer.install(desktop=args.include_desktop_launcher)
     return int(installer.incomplete and not args.dry_run)
 
 

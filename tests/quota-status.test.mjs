@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import extension, { agyGemini, codexEvent, codexHeaders, countdown, quotaText } from "../pi/quota-status.ts";
+import extension, { agyGemini, chatgptEvent, chatgptHeaders, countdown, quotaText } from "../pi/quota-status.ts";
 
 const now = Date.parse("2026-12-05T04:00:00Z");
 const hour = 3_600_000;
@@ -23,16 +23,16 @@ const agyOutput = (at) => JSON.stringify({ command: { data: { groups: [
   { buckets: [{ id: "3p-weekly", remaining_fraction: 0.9 }] },
 ] } } });
 
-test("Codex headers and stream use actual window sizes, not slot order", () => {
+test("ChatGPT quotas use actual window sizes, not slot order", () => {
   const short = { window_minutes: 300, used_percent: 12.5, reset_at: (now + 2 * hour) / 1000 };
   const week = { window_minutes: 10080, used_percent: 42, reset_at: (now + 49 * hour) / 1000 };
-  const fromEvent = codexEvent({ type: "codex.rate_limits", rate_limits: { primary: week, secondary: short } }, now);
-  const fromHeaders = codexHeaders(headers(now), now);
+  const fromEvent = chatgptEvent({ type: "codex.rate_limits", rate_limits: { primary: week, secondary: short } }, now);
+  const fromHeaders = chatgptHeaders(headers(now), now);
   assert.deepEqual(fromEvent, fromHeaders);
   assert.equal(quotaText("5h", fromEvent["5h"], now), "5h 87%/2h");
   assert.equal(quotaText("wk", fromEvent.wk, now), "wk 58%/2d1h");
-  assert.deepEqual(codexEvent({ type: "codex.rate_limits", metered_limit_name: "other", rate_limits: { primary: short } }, now), {});
-  assert.deepEqual(codexHeaders({ "x-codex-primary-window-minutes": "300", "x-codex-primary-used-percent": " " }, now), {});
+  assert.deepEqual(chatgptEvent({ type: "codex.rate_limits", metered_limit_name: "other", rate_limits: { primary: short } }, now), {});
+  assert.deepEqual(chatgptHeaders({ "x-codex-primary-window-minutes": "300", "x-codex-primary-used-percent": " " }, now), {});
 });
 
 test("AGY reads Gemini only and omits unavailable reset time", () => {
@@ -86,11 +86,11 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     events.after_provider_response({ headers: headers(Date.now()) }, context);
     const wide = footer.render(120);
     assert.match(wide[0], /\/work\/project \(main\) • Review/);
-    assert.match(wide[1], /^7\.5%\/200k ↑1\.2k ↓90 R800 \$0\.005 .*gpt-test • high · Codex 5h 87%.* · AGY 5h 88%/);
+    assert.match(wide[1], /^7\.5%\/200k ↑1\.2k ↓90 R800 \$0\.005 .*gpt-test • high · ChatGPT 5h 87%.* · AGY 5h 88%/);
     assert.equal(wide[1].length, 120);
     assert.equal(wide[2], "Other status");
     const narrow = footer.render(75);
-    assert.match(narrow[1], /gpt-test • high · Codex 5h 87%/);
+    assert.match(narrow[1], /gpt-test • high · ChatGPT 5h 87%/);
     assert.match(narrow[2], /^ +AGY 5h 88%/);
     assert.equal(narrow[2].length, 75);
     assert.ok(footer.render(16).every((line) => line.length <= 16));
@@ -99,7 +99,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     assert.match(footer.render(120)[1], /gpt-test • low/);
     assert.ok(redraws >= 3);
     await events.session_shutdown();
-    for (const provider of ["codex", "agy"]) {
+    for (const provider of ["chatgpt", "agy"]) {
       const data = JSON.parse(await readFile(join(home, `quota-${provider}.json`), "utf8"));
       assert.deepEqual(Object.keys(data).sort(), ["5h", "wk"]);
       assert.ok(Object.values(data).every((entry) => Object.keys(entry).every((key) => ["remaining", "observedAt", "resetAt"].includes(key))));
@@ -109,7 +109,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     const offline = start();
     await offline.events.session_start({}, context);
     await offline.commands.quota.handler("", context);
-    assert.match(footer.render(120)[1], /Codex 5h 87%.*AGY 5h 88%/);
+    assert.match(footer.render(120)[1], /ChatGPT 5h 87%.*AGY 5h 88%/);
     assert.equal(calls, before);
     await offline.events.session_shutdown();
   } finally {

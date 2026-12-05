@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Private Git-backed sync for Pi sessions."""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+
+MAX_SIZE = 95 * 1024 * 1024
+REPO_NAME = re.compile(r"[\w-]+/[\w.-]+", re.ASCII)
+SESSION_NAME = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)\.jsonl"
+)
+
+
+class SyncError(Exception):
+    pass
+
+
+def session_id(path):
+    folder, sep, file = path.partition("/")
+    match = SESSION_NAME.fullmatch(file) if sep and folder.startswith("--") and folder.endswith("--") else None
+    return match[1] if match else None
+
+
+def private_url(repo):
+    if not REPO_NAME.fullmatch(repo):
+        raise SyncError("Expected a separate private GitHub repository as OWNER/REPO.")
+    result = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{repo}"],
+                            capture_output=True, text=True, timeout=20)
+    if result.returncode:
+        raise SyncError("Could not verify repository privacy with gh; check its spelling and `gh auth status`.")
+    info = json.loads(result.stdout)
+    if info.get("visibility") != "private" or info.get("full_name", "").casefold() != repo.casefold():
+        raise SyncError("The exact repository must exist and be private on GitHub.")
+    return f"https://github.com/{info['full_name']}.git"
+
+
+class Sync:
+    def __init__(self, directory):
+        self.root = directory
+        self.gitdir = directory / ".git"
+
+    def git(self, *args, check=True, input=None):
+        network = args[0] == "fetch" or "push" in args[:3]
+        result = subprocess.run(["git", "-C", str(self.root), *args], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=45 if network else None, input=input,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        if check and result.returncode:
+            raise SyncError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
+        return result
+
+    def text(self, *args):
+        return os.fsdecode(self.git(*args).stdout).strip()
+
+    @contextlib.contextmanager
+    def lock(self, name, *, shared=False, nonblocking=False):
+        with (self.gitdir / f"psync-{name}.lock").open("ab") as stream:
+            flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(stream, flags | (fcntl.LOCK_NB if nonblocking else 0))
+            yield stream.fileno()
+
+    def setup(self, repo):
+        url = private_url(repo)
+        if self.gitdir.exists():
+            self.verify_repo()
+            if self.text("config", "--get", "psync.githubRepo").casefold() != repo.casefold():
+                raise SyncError("A different session repo is already configured; refusing to replace it.")
+            return
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.git("init", "-b", "main")
+        self.git("remote", "add", "origin", url)
+        self.git("config", "psync.githubRepo", repo)
+        print(f"psync: linked {self.root} to {repo}. No transcripts uploaded.")
+
+    def verify_repo(self):
+        if self.gitdir.is_symlink() or not self.gitdir.is_dir():
+            raise SyncError("Not set up. Run `psync init OWNER/PRIVATE-PI-REPO` first.")
+        for marker in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            if (self.gitdir / marker).exists():
+                raise SyncError("A Git operation is in progress; resolve or abort it first.")
+        if self.text("symbolic-ref", "--short", "HEAD") != "main":
+            raise SyncError("The Pi session repo must be on main.")
+
+    def fetch(self):
+        repo = self.text("config", "--get", "psync.githubRepo")
+        url = private_url(repo)
+        if (self.text("remote", "get-url", "--all", "origin") != url or
+                self.text("remote", "get-url", "--push", "--all", "origin") != url):
+            raise SyncError("Origin must point only to the verified private Pi repo.")
+        self.git("fetch", "--no-tags", "--prune", "origin")
+        remote = self.rev("refs/remotes/origin/main")
+        if not remote and self.text("for-each-ref", "--format=%(refname)", "refs/remotes/origin"):
+            raise SyncError("The remote has branches but no main; use an empty repo or one with main.")
+        if remote and any(not session_id(path) for path in self.paths("ls-tree", "-r", "--name-only", "-z", remote)):
+            raise SyncError("The remote contains non-Pi paths; use a separate, initially empty Pi sessions repo.")
+        return remote
+
+    def rev(self, ref):
+        return self.git("rev-parse", "--verify", "--quiet", ref, check=False).stdout.decode().strip()
+
+    def paths(self, *args):
+        return [os.fsdecode(p) for p in self.git(*args).stdout.split(b"\0") if p]
+
+    def changes(self):
+        # Do not propagate deletes from the Pi picker to other devices.
+        return sorted(set(self.paths("ls-files", "--others", "--exclude-standard", "-z") +
+                          self.paths("diff", "--name-only", "--diff-filter=MT", "-z", "--")))
+
+    def require_clean_index(self):
+        if self.paths("diff", "--cached", "--name-only", "-z"):
+            raise SyncError("The Git index contains staged paths. Unstage them before syncing.")
+
+    @staticmethod
+    def pathspec(paths):
+        return b"".join(os.fsencode(path) + b"\0" for path in paths)
+
+    def pull(self, *, stash=False):
+        self.require_clean_index()
+        remote, head = self.fetch(), self.rev("HEAD")
+        if not remote or remote == head:
+            return
+        if head:
+            if self.git("merge-base", "--is-ancestor", head, remote, check=False).returncode:
+                raise SyncError("Local main has commits not in origin/main; run `psync push` or resolve the divergence.")
+            tracked = self.paths("diff", "--name-only", "-z", "--")
+            if stash:
+                paths = sorted({p for p in tracked + self.changes() if session_id(p)})
+                if paths:
+                    self.git("--literal-pathspecs", "stash", "push", "--include-untracked", "-m", "psync before pull",
+                             "--pathspec-from-file=-", "--pathspec-file-nul", input=self.pathspec(paths))
+            elif tracked:
+                raise SyncError("Local tracked changes are pending; use `psync push` or `psync pull --stash`.")
+        self.git("merge", "--ff-only", "--no-autostash", remote)
+        self.git("branch", "--set-upstream-to=origin/main", "main")
+
+    @staticmethod
+    def valid_header(line, path):
+        try:
+            header = json.loads(line)
+        except ValueError:
+            return False
+        return (isinstance(header, dict) and header.get("type") == "session" and
+                header.get("id") == session_id(path) and isinstance(header.get("cwd"), str))
+
+    def validate_file(self, path):
+        local = self.root / path
+        if local.is_symlink() or local.parent.is_symlink() or not local.is_file():
+            raise SyncError(f"Not a regular Pi session: {path}")
+        if local.stat().st_size > MAX_SIZE:
+            raise SyncError(f"Session exceeds 95 MiB: {path}")
+        try:
+            with local.open("rb") as fh:
+                valid = self.valid_header(fh.readline(1024 * 1024), path)
+                fh.seek(-1, os.SEEK_END)
+                if valid and fh.read(1) == b"\n":
+                    return
+        except OSError:
+            pass
+        raise SyncError(f"Not a complete native Pi transcript: {path}")
+
+    def verify_outgoing(self, remote):
+        revs = self.text("rev-list", "HEAD", *([f"^{remote}"] if remote else [])).splitlines()
+        for rev in revs:
+            for path in self.paths("diff-tree", "--root", "-m", "-r", "--no-commit-id", "--name-only", "-z", rev):
+                if not session_id(path):
+                    raise SyncError(f"Outgoing commit {rev[:8]} includes a non-session path: {path}")
+                obj = f"{rev}:{path}"
+                if self.git("cat-file", "-e", obj, check=False).returncode == 0:
+                    mode = self.text("--literal-pathspecs", "ls-tree", rev, "--", path).split()[0]
+                    if mode not in {"100644", "100755"} or int(self.text("cat-file", "-s", obj)) > MAX_SIZE:
+                        raise SyncError(f"Outgoing commit {rev[:8]} includes an invalid blob: {path}")
+                    with subprocess.Popen(["git", "-C", str(self.root), "cat-file", "blob", obj],
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                        valid = self.valid_header(proc.stdout.readline(1024 * 1024), path)
+                        proc.stdout.close()
+                    if not valid:
+                        raise SyncError(f"Outgoing commit {rev[:8]} includes a non-Pi blob: {path}")
+
+    def push(self, message=None):
+        self.require_clean_index()
+        files = [path for path in self.changes() if session_id(path)]
+        for path in files:
+            self.validate_file(path)
+        if files:
+            self.git("--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul",
+                     input=self.pathspec(files))
+            label_file = Path.home() / ".config/agent-sync/machine-name"
+            label = label_file.read_text().strip() if label_file.is_file() else socket.gethostname()
+            self.git("commit", "-m", message or f"Sync Pi sessions from {label}")
+        try:
+            remote = self.fetch()
+            head = self.rev("HEAD")
+            if not head:
+                if remote:
+                    self.git("merge", "--ff-only", "--no-autostash", remote)
+                    self.git("branch", "--set-upstream-to=origin/main", "main")
+                return
+            self.verify_outgoing(remote)
+            if remote and remote != head:
+                base = self.git("merge-base", head, remote, check=False).stdout.decode().strip()
+                if not base:
+                    raise SyncError("Local and remote histories are unrelated. Preserve both and join them manually.")
+                if base == head:
+                    return self.pull()
+                if base != remote:
+                    def ids(old, new):
+                        return {session_id(p) for p in self.paths("diff", "--name-only", "--no-renames", "-z", old, new)} - {None}
+                    overlap = ids(base, head) & ids(base, remote) & ids(head, remote)
+                    if overlap:
+                        raise SyncError(f"Sessions changed on both devices: {', '.join(sorted(overlap))}. Both histories are intact.")
+                    try:
+                        self.git("rebase", "--no-autostash", remote)
+                    except SyncError:
+                        if any((self.gitdir / name).exists() for name in ("rebase-merge", "rebase-apply")):
+                            self.git("rebase", "--abort")
+                        raise
+            self.git("-c", "push.followTags=false", "push", "-u", "origin", "refs/heads/main:refs/heads/main")
+        except (SyncError, subprocess.TimeoutExpired, OSError) as exc:
+            raise SyncError(f"{exc}\nLocal sessions are intact; retry `psync push` after resolving this.") from exc
+
+    def pull_when_possible(self):
+        try:
+            self.pull()
+        except (SyncError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f"psync: using local sessions: {exc}", file=sys.stderr)
+
+    def pick_resume(self, args):
+        """Return Pi argv and whether the pre-picker pull has already been considered."""
+        flags, separator, remaining = list(args), [], []
+        if "--" in flags:
+            pos = flags.index("--")
+            flags, separator, remaining = flags[:pos], ["--"], flags[pos + 1:]
+        native, cwd_only = "--native" in flags, "--cwd-only" in flags
+        flags = [arg for arg in flags if arg not in {"--native", "--cwd-only"}]
+        args = flags + separator + remaining
+        native_only = {"-h", "--help", "-v", "--version", "-p", "--print", "--mode", "--list-models", "--export",
+                       "--no-session", "--session", "--session-id", "--fork", "--resume", "-r", "--continue", "-c"}
+        picker = Path(__file__).resolve().with_name("pi_session_picker.py")
+        if (native or any(flag.split("=", 1)[0] in native_only for flag in flags[1:])
+                or not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
+                or not picker.is_file() or not shutil.which("fzf")):
+            return args, False
+
+        if self.gitdir.exists():
+            self.verify_repo()
+            with self.lock("git"):
+                try:
+                    with self.lock("active", nonblocking=True):
+                        self.pull_when_possible()
+                except BlockingIOError:
+                    pass
+        # Don't hold the active lock while the picker is waiting for input. A different
+        # wrapped Pi can finish its normal push even if this chooser is left open.
+        result = subprocess.run([sys.executable, str(picker), str(self.root), *(["--cwd-only"] if cwd_only else [])],
+                                stdout=subprocess.PIPE)
+        if result.returncode in (1, 130, -2):
+            return None, True
+        if result.returncode == 0:
+            chosen = Path(os.fsdecode(result.stdout))
+            if (chosen.parent.parent == self.root and session_id(str(chosen.relative_to(self.root)))
+                    and not chosen.is_symlink() and not chosen.parent.is_symlink() and chosen.is_file()):
+                return ["--session", str(chosen), *args[1:]], True
+        print("psync: using Pi's built-in session picker.", file=sys.stderr)
+        return args, True
+
+    @property
+    def exit_log(self):
+        return self.gitdir / "psync-terminal-close.log"
+
+    def sync_on_exit(self):
+        # Both the wrapper and Pi inherit the write end. EOF means no more writes from this launch.
+        sys.stdin.buffer.read()
+        try:
+            with self.lock("git"):
+                with self.lock("active", nonblocking=True):
+                    self.verify_repo()
+                    self.push()
+            print("psync: Sync finished.")
+            return 0
+        except BlockingIOError:
+            print("psync: Another wrapped session is open; leaving sync to it.")
+            return 0
+        except (SyncError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            print(f"psync: {exc}\nRetry `psync push` when Pi is closed.")
+            return 1
+
+    def launch(self, args, binary, *, picker=False):
+        prepared = False
+        if picker:
+            args, prepared = self.pick_resume(args)
+            if args is None:
+                return 0
+        if not self.gitdir.exists():
+            print("psync: not set up; starting Pi locally (no sync).", file=sys.stderr)
+            os.execv(binary, [binary, *args])
+        self.verify_repo()
+        with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as live:
+            with self.lock("git"):
+                try:
+                    fd = live.enter_context(self.lock("active", nonblocking=True))
+                    if not prepared:
+                        self.pull_when_possible()
+                    fcntl.flock(fd, fcntl.LOCK_SH)
+                except BlockingIOError:
+                    fd = live.enter_context(self.lock("active", shared=True))
+            # Start the watcher before Pi. It has no controlling terminal, and inherits neither lock.
+            reader, writer = os.pipe()
+            cleanup.callback(os.close, writer)
+            try:
+                log = os.open(self.exit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    watcher = subprocess.Popen(
+                        [sys.executable, str(Path(__file__).resolve()), "_sync-on-exit", str(self.root)],
+                        stdin=reader, stdout=log, stderr=log, start_new_session=True,
+                    )
+                finally:
+                    os.close(log)
+            finally:
+                os.close(reader)
+
+            child = closing = None
+
+            def close(signum, _frame):
+                nonlocal closing
+                if closing is None:
+                    closing = signum
+                    if child is not None:
+                        # A terminal may signal only the wrapper (for example, a direct Kitty child).
+                        with contextlib.suppress(ProcessLookupError):
+                            child.send_signal(signum)
+
+            for sig, handler in ((signal.SIGHUP, close), (signal.SIGTERM, close), (signal.SIGINT, lambda *_: None)):
+                live.callback(signal.signal, sig, signal.signal(sig, handler))
+            if closing is not None:
+                return 128 + closing
+            # Pi inherits the active lock and writer so a killed wrapper cannot start sync early.
+            with subprocess.Popen([binary, *args], pass_fds=(fd, writer)) as child:
+                if closing is not None:
+                    close_signal, closing = closing, None
+                    close(close_signal, None)
+                status = child.wait()
+            child = None
+        if closing is None and watcher.wait():
+            print(f"psync: automatic sync failed; see {self.exit_log} or retry `psync push`.", file=sys.stderr)
+        return status if status >= 0 else 128 - status
+
+
+LAUNCH_COMMANDS = {
+    "pi": "Start Pi and sync interactive sessions on exit",
+    "presume": "Pick a Pi session (--cwd-only or --native) and sync on exit",
+}
+
+
+def pi_binary():
+    explicit = os.environ.get("PSYNC_PI_BIN")
+    candidates = ([Path(explicit).expanduser()] if explicit else
+                  [Path.home() / ".pi/agent/bin/pi", *(Path(p) / "pi" for p in os.get_exec_path())])
+    for candidate in candidates:
+        if (candidate.is_file() and os.access(candidate, os.X_OK)
+                and not candidate.samefile(__file__)):
+            return str(candidate.absolute())
+    raise SyncError("Could not find the real Pi executable. Install Pi or set PSYNC_PI_BIN to its path.")
+
+
+def pi_args_without_picker_flags(args):
+    end = args.index("--") if "--" in args else len(args)
+    return [a for a in args[:end] if a not in {"--native", "--cwd-only"}] + args[end:]
+
+
+def should_sync(args):
+    end = args.index("--") if "--" in args else len(args)
+    flags = {arg.split("=", 1)[0] for arg in args[:end]}
+    commands = {"install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"}
+    passthrough = {"-h", "--help", "-v", "--version", "--list-models", "--export", "-p", "--print",
+                   "--no-session", "--agent-dir", "--session-dir"}
+    mode = next((a.partition("=")[2] if "=" in a else args[i + 1] if i + 1 < end else ""
+                 for i, a in enumerate(args[:end]) if a.split("=", 1)[0] == "--mode"), "text")
+    return (not os.environ.get("PSYNC_DISABLE") and not os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+            and sys.stdin.isatty() and sys.stdout.isatty() and mode == "text"
+            and not flags & passthrough and not (args and args[0] in commands))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("init", help="Link the default Pi sessions directory to an existing private GitHub repo").add_argument("repo")
+    commands.add_parser("status", help="Show local status (no network)")
+    commands.add_parser("pull", help="Fetch and fast-forward only").add_argument(
+        "--stash", action="store_true", help="Stash local transcript changes before fast-forwarding")
+    commands.add_parser("push", help="Commit new/changed sessions and push").add_argument("message", nargs="?")
+    for name, help_text in LAUNCH_COMMANDS.items():
+        commands.add_parser(name, help=help_text, add_help=False)
+    name = Path(sys.argv[0]).name
+    argv = ([name] if name in LAUNCH_COMMANDS else []) + sys.argv[1:]
+    if len(argv) == 2 and argv[0] == "_sync-on-exit":
+        return Sync(Path(argv[1])).sync_on_exit()
+    if argv and argv[0] in LAUNCH_COMMANDS:
+        args, pi_args = parser.parse_args(argv[:1]), argv[1:]
+    else:
+        args, pi_args = parser.parse_args(argv), []
+    agent = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser().resolve()
+    sync = Sync(agent / "sessions")
+    try:
+        if args.action == "init":
+            sync.setup(args.repo)
+        elif args.action in LAUNCH_COMMANDS:
+            binary = pi_binary()
+            picker = args.action == "presume"
+            if not should_sync(pi_args):
+                native_args = ["--resume", *pi_args_without_picker_flags(pi_args)] if picker else pi_args
+                os.execv(binary, [binary, *native_args])
+            return sync.launch(["--resume", *pi_args] if picker else pi_args, binary, picker=picker)
+        else:
+            sync.verify_repo()
+            with sync.lock("git"):
+                if args.action == "status":
+                    print(sync.text("status", "--short", "--branch"))
+                else:
+                    with sync.lock("active", nonblocking=True):
+                        sync.pull(stash=args.stash) if args.action == "pull" else sync.push(args.message)
+        return 0
+    except BlockingIOError:
+        print("psync: a wrapped Pi session is still running.", file=sys.stderr)
+    except (SyncError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        print(f"psync: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        return 130
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

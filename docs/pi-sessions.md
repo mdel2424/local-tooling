@@ -1,0 +1,19 @@
+# Private Pi session sync
+
+Run the [workstation installer](pi-workstation.md), install `gh`, then authenticate with `gh auth login` and `gh auth setup-git`.
+
+Choose a **separate, private GitHub repository** for transcripts, initially empty. Review what you are willing to share before the first upload: transcripts can include prompts, file contents, and tool output. Never use a public repo, your tooling repo, or an existing archive from another harness. Keep auth, settings, quota caches, and trust files local.
+
+```sh
+psync init OWNER/pi-sessions  # Verifies privacy; does not upload
+psync pull
+```
+
+## Daily use
+
+- `pi` starts in the current directory. `pi -c` continues this directory's latest session. Both pull before opening when possible.
+- `presume` searches by session name and last sent message. Enter opens the selected session in its recorded workspace; Esc cancels without pushing. Use `--cwd-only` to limit the list or `--native` for Pi's picker. If `fzf` is unavailable, Pi's picker is used.
+- The last wrapped session to exit pushes after Pi stops writing. `/quit` waits for the push; closing a Kitty tab or window leaves a detached process to finish it. See `~/.pi/agent/sessions/.git/psync-terminal-close.log` for the result. A hard kill cannot save anything Pi hasn't written to disk.
+- `psync status`, `psync pull [--stash]`, and `psync push` are for maintenance. After a network failure or machine shutdown, retry `psync push` with Pi closed. If the same session was edited on both devices, both Git versions are kept and sync stops for manual resolution.
+
+Sync uses Pi's default workspace-grouped storage under `~/.pi/agent/sessions` (or the same layout under `PI_CODING_AGENT_DIR`). Scripted invocations, explicit `--agent-dir`/`--session-dir` overrides, and `PSYNC_DISABLE=1 pi` bypass sync. Avoid using alternate storage configured in Pi settings with this workflow. Don't leave an unwrapped writer open while syncing, and edit each session on only one machine at a time. Files over 95 MiB aren't pushed; move large sessions outside the sync directory after Pi exits rather than truncating them. Local picker deletion doesn't remove the transcript from Git history.

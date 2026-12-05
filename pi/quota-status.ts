@@ -6,7 +6,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 const windows = ["5h", "wk"] as const;
 const slots = ["primary", "secondary"] as const;
-const providers = ["codex", "agy"] as const;
+const providers = ["chatgpt", "agy"] as const;
+const chatgptProvider = "openai-codex"; // Pi's provider ID, not a CLI dependency.
 type Window = typeof windows[number];
 type Provider = typeof providers[number];
 type Quota = { remaining: number; observedAt: number; resetAt?: number };
@@ -27,7 +28,7 @@ const quota = (remaining: number, resetAt: number, observedAt: number): Quota | 
   return { remaining, observedAt, ...(validReset ? { resetAt } : {}) };
 };
 
-export function codexHeaders(headers: Record<string, string>, now: number): Snapshot {
+export function chatgptHeaders(headers: Record<string, string>, now: number): Snapshot {
   const result: Snapshot = {};
   for (const slot of slots) {
     const base = `x-codex-${slot}`;
@@ -38,7 +39,7 @@ export function codexHeaders(headers: Record<string, string>, now: number): Snap
   return result;
 }
 
-export function codexEvent(data: unknown, now: number): Snapshot {
+export function chatgptEvent(data: unknown, now: number): Snapshot {
   if (!data || typeof data !== "object") return {};
   type Bucket = { window_minutes?: number; used_percent?: number; reset_at?: number };
   const event = data as { type?: string; metered_limit_name?: string; limit_name?: string;
@@ -154,7 +155,7 @@ const plain = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, " ");
 export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTools> = () => import("@earendil-works/pi-tui")) {
   const cacheRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
   const cacheFile = (provider: Provider) => join(cacheRoot, `quota-${provider}.json`);
-  const snapshots: Record<Provider, Snapshot> = { codex: {}, agy: {} };
+  const snapshots: Record<Provider, Snapshot> = { chatgpt: {}, agy: {} };
   const pending: Partial<Record<Provider, Promise<void>>> = {};
   const shutdown = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -186,10 +187,10 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     providers.flatMap((provider) => {
       const entries = values(provider, now);
       if (!entries.length) {
-        return provider === "codex" && ctx.model?.provider === "openai-codex"
-          ? [theme.fg("dim", "Codex: after first reply")] : [];
+        return provider === "chatgpt" && ctx.model?.provider === chatgptProvider
+          ? [theme.fg("dim", "ChatGPT: after first reply")] : [];
       }
-      const label = provider === "codex" ? "Codex" : "AGY";
+      const label = provider === "chatgpt" ? "ChatGPT" : "AGY";
       const stats = entries.map(([window, value]) => {
         const color = value.remaining <= 10 && (value.resetAt === undefined || value.resetAt > now) ? "warning" : "dim";
         const stale = now - value.observedAt > agyInterval ? "~" : "";
@@ -303,10 +304,10 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     timer.unref();
   });
   pi.on("after_provider_response", ({ headers }, ctx) => {
-    if (ctx.mode === "tui" && ctx.model?.provider === "openai-codex") update("codex", codexHeaders(headers, Date.now()));
+    if (ctx.mode === "tui" && ctx.model?.provider === chatgptProvider) update("chatgpt", chatgptHeaders(headers, Date.now()));
   });
   pi.on("provider_stream_event", ({ provider, data }, ctx) => {
-    if (ctx.mode === "tui" && provider === "openai-codex") update("codex", codexEvent(data, Date.now()));
+    if (ctx.mode === "tui" && provider === chatgptProvider) update("chatgpt", chatgptEvent(data, Date.now()));
   });
   pi.on("model_select", () => redrawFooter());
   pi.on("thinking_level_select", () => redrawFooter());
@@ -324,10 +325,10 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
       const now = Date.now();
       const details = providers.flatMap((provider) => {
         const entries = values(provider, now);
-        const name = provider === "codex" ? "Codex" : "AGY Gemini";
+        const name = provider === "chatgpt" ? "ChatGPT" : "AGY Gemini";
         return entries.length
           ? entries.map(([window, value]) => `${name} ${quotaText(window, value, now)}${value.resetAt === undefined ? "" : ` (${new Date(value.resetAt).toLocaleString()})`}`)
-          : [`${name}: ${provider === "codex" ? "waiting for quota metadata in a reply" : "no quota snapshot"}`];
+          : [`${name}: ${provider === "chatgpt" ? "waiting for quota metadata in a reply" : "no quota snapshot"}`];
       });
       if (agyProblem) details.push(agyProblem);
       ctx.ui.notify(details.join("\n"), "info");
