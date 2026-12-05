@@ -193,7 +193,7 @@ class PickerTests(unittest.TestCase):
             new = make("new", "/workspace/ui", [
                 {"type": "session_info", "name": "Earlier title"},
                 {"type": "session_info", "name": "東京\x1b[31m\u202e\0 renewed"},
-                {"type": "message", "timestamp": "2026-12-04T09:00:00Z", "message": {"role": "user", "content": "Please verify this"}},
+                {"type": "message", "timestamp": "2026-12-04T10:20:00Z", "message": {"role": "user", "content": "Please verify this"}},
             ])
             newest = make("newest", "/other/api", [
                 {"type": "message", "timestamp": "2026-12-04T10:00:00Z", "message": {"role": "user", "content": [{"type": "image"}]}},
@@ -202,26 +202,26 @@ class PickerTests(unittest.TestCase):
             (new.parent / "not-a-session.jsonl").write_text("{}")
             (new.parent / "linked.jsonl").symlink_to(old)
             sessions = picker.list_sessions(root)
-            self.assertEqual([item.path for item in sessions], [newest, old, new])
-            self.assertEqual([item.name for item in sessions], ["api", "api", "東京 renewed"])
-            self.assertEqual([item.summary for item in sessions], ["", "Reviewed the API  changes.", "Please verify this"])
-            self.assertEqual(sessions[1].worked_at, picker.timestamp("2026-12-04T09:50:00Z"))
+            self.assertEqual([item.path for item in sessions], [new, newest, old])
+            self.assertEqual([item.name for item in sessions], ["東京 renewed", "api", "api"])
+            self.assertEqual([item.summary for item in sessions], ["Please verify this", "", "Reviewed the API  changes."])
+            self.assertEqual(sessions[2].worked_at, picker.timestamp("2026-12-04T09:50:00Z"))
             self.assertEqual([item.path for item in picker.list_sessions(root, "/workspace/api")], [old])
             widths = picker.table_widths(80)
             rows = list(picker.picker_rows(sessions, picker.timestamp("2026-12-04T11:00:00Z"), widths))
-            self.assertTrue(rows[2].startswith("2\t\x1b[1m東京 renewed".encode()))
-            self.assertNotIn(b"\x1b[31m", rows[2])
-            self.assertNotIn("\u202e".encode(), rows[2])
-            self.assertEqual(rows[2].count(b"\0"), 1)
-            self.assertNotIn(b"/workspace/ui", rows[2])
-            self.assertIn(b"2h ago", rows[2])
-            self.assertIn(b"[Image]", rows[0])
-            self.assertIn(b"Last prompt", rows[1])
-            self.assertIn(b"1h ago", rows[1])
-            self.assertTrue(rows[1].endswith(b"\tReviewed the API  changes.\0"))
-            self.assertNotIn(b"Extra text", rows[1])
+            self.assertTrue(rows[0].startswith("0\t\x1b[1m東京 renewed".encode()))
+            self.assertNotIn(b"\x1b[31m", rows[0])
+            self.assertNotIn("\u202e".encode(), rows[0])
+            self.assertEqual(rows[0].count(b"\0"), 1)
+            self.assertNotIn(b"/workspace/ui", rows[0])
+            self.assertIn(b"40m ago", rows[0])
+            self.assertIn(b"[Image]", rows[1])
+            self.assertIn(b"Last prompt", rows[2])
+            self.assertIn(b"1h ago", rows[2])
+            self.assertTrue(rows[2].endswith(b"\tReviewed the API  changes.\0"))
+            self.assertNotIn(b"Extra text", rows[2])
             for hidden in (b"First prompt", b"private body", b"Do not put in picker"):
-                self.assertNotIn(hidden, rows[1])
+                self.assertNotIn(hidden, rows[2])
             for row in rows:
                 self.assertNotIn(b"\n", row)
                 text = picker.ANSI.sub("", row.decode().split("\t")[1])

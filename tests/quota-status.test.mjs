@@ -54,6 +54,8 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
   let calls = 0;
   let redraws = 0;
   let footer;
+  const setTitle = (title) => { terminal.title = title; };
+  const terminal = { setTitle, title: "" };
   const theme = { fg: (_color, text) => text };
   const widthTools = { visibleWidth: (text) => text.length, truncateToWidth: (text, width) => text.slice(0, width) };
   const digits = { input: 1200, output: 90, cacheRead: 800, cacheWrite: 0, cost: { total: 0.005 } };
@@ -62,7 +64,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     getContextUsage: () => ({ percent: 7.5, contextWindow: 200_000 }),
     sessionManager: { getLeafId: () => "entry", getSessionName: () => "Review",
       getEntries: () => [{ type: "message", message: { role: "assistant", usage: digits } }] },
-    ui: { setFooter: (make) => { footer = make({ requestRender: () => { redraws++; } }, theme, {
+    ui: { setFooter: (make) => { footer = make({ terminal, requestRender: () => { redraws++; } }, theme, {
       getGitBranch: () => "main", onBranchChange: () => () => {}, getExtensionStatuses: () => new Map([["other", "Other status"]]),
     }); }, notify: () => {} },
   };
@@ -82,6 +84,9 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
   try {
     const { events, commands } = start();
     await events.session_start({}, context);
+    assert.equal(terminal.title, "pi - project");
+    terminal.setTitle("pi - Renamed session - project");
+    assert.equal(terminal.title, "pi - project");
     await commands.quota.handler("", context);
     events.after_provider_response({ headers: headers(Date.now()) }, context);
     const wide = footer.render(120);
@@ -104,6 +109,8 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
       assert.deepEqual(Object.keys(data).sort(), ["5h", "wk"]);
       assert.ok(Object.values(data).every((entry) => Object.keys(entry).every((key) => ["remaining", "observedAt", "resetAt"].includes(key))));
     }
+    footer.dispose();
+    assert.equal(terminal.setTitle, setTitle);
     process.env.PI_OFFLINE = "1";
     const before = calls;
     const offline = start();
@@ -112,6 +119,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     assert.match(footer.render(120)[1], /ChatGPT 5h 87%.*AGY 5h 88%/);
     assert.equal(calls, before);
     await offline.events.session_shutdown();
+    footer.dispose();
   } finally {
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[name];

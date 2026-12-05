@@ -178,7 +178,7 @@ def list_sessions(root, current=None):
             continue
         if (session := session_info(path)) and (current is None or os.path.realpath(session.cwd) == current):
             sessions.append(session)
-    return sorted(sessions, key=lambda session: (session.name.casefold(), -session.worked_at, str(session.path)))
+    return sorted(sessions, key=lambda session: (-session.worked_at, session.name.casefold(), str(session.path)))
 
 
 def relative_age(activity, now):

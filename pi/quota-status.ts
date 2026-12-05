@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const windows = ["5h", "wk"] as const;
@@ -203,6 +203,13 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     const widths = await loadWidthTools();
     if (shutdown.signal.aborted) return;
     ctx.ui.setFooter((tui, theme, data) => {
+      // Pi also writes the title directly after binding the UI and on /name.
+      const terminal = tui.terminal;
+      const setTitle = terminal.setTitle;
+      const folder = (basename(ctx.cwd) || ctx.cwd).replace(/[\p{Cc}\p{Cf}]/gu, "");
+      const setWorkspaceTitle = () => setTitle.call(terminal, `pi - ${folder}`);
+      terminal.setTitle = setWorkspaceTitle;
+      setWorkspaceTitle();
       redrawFooter = () => tui.requestRender();
       const unsubscribe = data.onBranchChange(redrawFooter);
       let lastLeaf: string | null | undefined;
@@ -210,7 +217,11 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
       let left = "";
       return {
         invalidate() { lastLeaf = undefined; },
-        dispose() { unsubscribe(); redrawFooter = () => {}; },
+        dispose() {
+          if (terminal.setTitle === setWorkspaceTitle) terminal.setTitle = setTitle;
+          unsubscribe();
+          redrawFooter = () => {};
+        },
         render(width) {
           if (width < 1 || shutdown.signal.aborted) return [];
           const session = ctx.sessionManager;
