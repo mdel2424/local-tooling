@@ -4,6 +4,10 @@ This document captures the full set of custom CLI tools, agent integrations, ski
 
 ---
 
+## Pi (primary harness)
+
+See [Pi workstation setup](pi-migration.md) for the installer, workflow replacements, and remaining differences. The tools below also support the legacy Codex setup.
+
 ## 1. Antigravity CLI (`agy`)
 
 - **Binary:** Installed via the official Antigravity CLI installer at `~/.local/bin/agy`.

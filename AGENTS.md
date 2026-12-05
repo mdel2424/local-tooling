@@ -8,7 +8,11 @@ Use this repository when the user asks to replicate, audit, or update their loca
 2. **Never clobber existing local configs.** Always preview with `python3 scripts/apply.py --check` or `--dry-run`, and preserve unrelated keys in `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/mcp_config.json`, `~/.codex/config.toml`, and `~/.inputrc`.
 3. **Never touch `~/.codex/sessions/` directly during tooling setup.** Use the `codex-sync-setup` skill from `~/.agent-context` for session-repo setup.
 
-## Syncing a Machine from This Repo
+## Syncing a Pi machine
+
+Follow [the Pi guide](docs/pi-migration.md). Preview with `python3 scripts/apply-pi.py --dry-run`, apply with `--apply`, then check with `--check` and `pi mcp list`. Keep existing Codex data intact. Session syncing requires separate opt-in and a verified private Pi repository; see `~/.agent-context/skills/pi-sync-setup/SKILL.md`.
+
+## Legacy Codex / Antigravity setup
 
 1. Pull the latest changes in `~/dev/local-tooling`:
    ```bash

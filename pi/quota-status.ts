@@ -1,0 +1,236 @@
+import { randomUUID } from "node:crypto";
+import { readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+const windows = ["5h", "wk"] as const;
+const slots = ["primary", "secondary"] as const;
+const providers = ["codex", "agy"] as const;
+type Window = typeof windows[number];
+type Provider = typeof providers[number];
+type Quota = { remaining: number; observedAt: number; resetAt?: number };
+type Snapshot = Partial<Record<Window, Quota>>;
+const minute = 60_000;
+const agyInterval = 5 * minute;
+const maxAge = 7 * 24 * 60 * minute;
+
+const number = (value: unknown) => typeof value === "number" || (typeof value === "string" && value.trim()) ? Number(value) : NaN;
+const activeWindow = (value: unknown): Window | undefined => {
+  const minutes = number(value);
+  return minutes === 300 ? "5h" : minutes === 10080 ? "wk" : undefined;
+};
+const quota = (remaining: number, resetAt: number, observedAt: number): Quota | undefined => {
+  if (!Number.isFinite(remaining) || remaining < 0 || remaining > 100) return undefined;
+  // Don't show missing timestamps or a provider's zero/epoch sentinel as a reset.
+  const validReset = Number.isFinite(resetAt) && resetAt > 0 && Math.abs(resetAt - observedAt) <= maxAge * 2;
+  return { remaining, observedAt, ...(validReset ? { resetAt } : {}) };
+};
+
+export function codexHeaders(headers: Record<string, string>, now: number): Snapshot {
+  const result: Snapshot = {};
+  for (const slot of slots) {
+    const base = `x-codex-${slot}`;
+    const window = activeWindow(headers[`${base}-window-minutes`]);
+    const value = quota(100 - number(headers[`${base}-used-percent`]), 1000 * number(headers[`${base}-reset-at`]), now);
+    if (window && value) result[window] = value;
+  }
+  return result;
+}
+
+export function codexEvent(data: unknown, now: number): Snapshot {
+  if (!data || typeof data !== "object") return {};
+  type Bucket = { window_minutes?: number; used_percent?: number; reset_at?: number };
+  const event = data as { type?: string; metered_limit_name?: string; limit_name?: string;
+    rate_limits?: Partial<Record<typeof slots[number], Bucket>> };
+  if (event.type !== "codex.rate_limits" || (event.metered_limit_name ?? event.limit_name ?? "codex") !== "codex") return {};
+  const result: Snapshot = {};
+  for (const slot of slots) {
+    const bucket = event.rate_limits?.[slot];
+    const window = activeWindow(bucket?.window_minutes);
+    const value = quota(100 - number(bucket?.used_percent), 1000 * number(bucket?.reset_at), now);
+    if (window && value) result[window] = value;
+  }
+  return result;
+}
+
+export function agyGemini(json: string, now: number): Snapshot {
+  type Bucket = { id?: string; remaining_fraction?: number; reset_time?: string };
+  const result: Snapshot = {};
+  const payload = JSON.parse(json) as { command?: { data?: { groups?: { buckets?: Bucket[] }[] } } } | null;
+  const groups = payload?.command?.data?.groups;
+  if (!Array.isArray(groups)) return result;
+  for (const group of groups) {
+    if (!Array.isArray(group?.buckets)) continue;
+    for (const bucket of group.buckets) {
+      const window = bucket?.id === "gemini-5h" ? "5h" : bucket?.id === "gemini-weekly" ? "wk" : undefined;
+      if (!window) continue;
+      const value = quota(100 * number(bucket.remaining_fraction), Date.parse(bucket.reset_time ?? ""), now);
+      if (value) result[window] = value;
+    }
+  }
+  return result;
+}
+
+export function countdown(ms: number): string {
+  if (ms <= 0) return "due";
+  const mins = Math.floor(ms / minute);
+  if (!mins) return "<1m";
+  const hrs = Math.floor(mins / 60);
+  if (hrs >= 24) return `${Math.floor(hrs / 24)}d${hrs % 24 ? `${hrs % 24}h` : ""}`;
+  return `${hrs ? `${hrs}h` : ""}${mins % 60 || !hrs ? `${mins % 60}m` : ""}`;
+}
+
+export function quotaText(window: Window, value: Quota, now: number): string {
+  if (value.resetAt !== undefined && value.resetAt <= now) return `${window} due`;
+  const pct = Math.floor(value.remaining + 1e-8);
+  return `${window} ${pct}%${value.resetAt === undefined ? "" : `/${countdown(value.resetAt - now)}`}`;
+}
+
+function merge(current: Snapshot, incoming: Snapshot) {
+  for (const window of windows) {
+    const value = incoming[window];
+    if (!value || (current[window]?.observedAt ?? 0) > value.observedAt) continue;
+    current[window] = value;
+  }
+}
+
+async function readCache(file: string, now: number): Promise<Snapshot> {
+  const result: Snapshot = {};
+  try {
+    const raw = JSON.parse(await readFile(file, "utf8")) as Snapshot | null;
+    for (const window of windows) {
+      const entry = raw?.[window];
+      if (!entry || !Number.isFinite(entry.observedAt) || now - entry.observedAt > maxAge || entry.observedAt > now + minute) continue;
+      const value = quota(number(entry.remaining), number(entry.resetAt), entry.observedAt);
+      if (value) result[window] = value;
+    }
+  } catch { /* No saved snapshot, or it was unreadable. */ }
+  return result;
+}
+
+export default function (pi: ExtensionAPI) {
+  const cacheRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  const cacheFile = (provider: Provider) => join(cacheRoot, `quota-${provider}.json`);
+  const snapshots: Record<Provider, Snapshot> = { codex: {}, agy: {} };
+  const pending: Partial<Record<Provider, Promise<void>>> = {};
+  const shutdown = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let nextAgy = 0;
+  let agyQuery: Promise<void> | undefined;
+  let agyProblem = "";
+  const agyEnabled = () => process.env.PI_NO_AGY_USAGE !== "1" && process.env.PI_OFFLINE !== "1";
+
+  const save = (provider: Provider, update: Snapshot) => {
+    const file = cacheFile(provider);
+    pending[provider] = (pending[provider] ?? Promise.resolve()).then(async () => {
+      const current = await readCache(file, Date.now());
+      merge(current, update);
+      const tmp = `${file}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tmp, JSON.stringify(current) + "\n", { mode: 0o600, flag: "wx" });
+        await rename(tmp, file);
+      } catch { await unlink(tmp).catch(() => {}); }
+    });
+  };
+
+  const values = (provider: Provider, now: number) => windows.flatMap((window) => {
+    const value = snapshots[provider][window];
+    return value && now - value.observedAt <= maxAge ? [[window, value] as const] : [];
+  });
+
+  const show = (ctx: ExtensionContext) => {
+    if (ctx.mode !== "tui" || shutdown.signal.aborted) return;
+    const now = Date.now();
+    const lines = providers.flatMap((provider) => {
+      const entries = values(provider, now);
+      if (!entries.length) {
+        return provider === "codex" && ctx.model?.provider === "openai-codex"
+          ? [ctx.ui.theme.fg("dim", "Codex: after first reply")] : [];
+      }
+      const label = provider === "codex" ? "Codex" : "AGY";
+      const stats = entries.map(([window, value]) => {
+        const color = value.remaining <= 10 && (value.resetAt === undefined || value.resetAt > now) ? "warning" : "dim";
+        const stale = now - value.observedAt > agyInterval ? "~" : "";
+        return ctx.ui.theme.fg(color, stale + quotaText(window, value, now));
+      });
+      return [`${ctx.ui.theme.fg("accent", label)} ${stats.join(" ")}`];
+    });
+    ctx.ui.setStatus("00-quotas", lines.join(" · ") || undefined);
+  };
+
+  const update = (provider: Provider, snapshot: Snapshot, ctx: ExtensionContext) => {
+    if (!Object.keys(snapshot).length || shutdown.signal.aborted) return;
+    merge(snapshots[provider], snapshot);
+    show(ctx);
+    save(provider, snapshot);
+  };
+
+  const fetchAgy = (ctx: ExtensionContext, force = false): Promise<void> => {
+    if (agyQuery) return agyQuery;
+    if (!agyEnabled() || shutdown.signal.aborted || (!force && Date.now() < nextAgy)) return Promise.resolve();
+    nextAgy = Date.now() + agyInterval;
+    agyQuery = (async () => {
+      try {
+        // AGY usage is an account query, not a prompt or a workspace handoff.
+        const result = await pi.exec("agy", ["usage", "--json"], {
+          cwd: homedir(), timeout: 15_000, maxBuffer: 128 * 1024, signal: shutdown.signal,
+        });
+        const snapshot = result.code === 0 && !result.truncated ? agyGemini(result.stdout, Date.now()) : {};
+        agyProblem = Object.keys(snapshot).length ? "" : "AGY usage unavailable; check `agy usage`.";
+        update("agy", snapshot, ctx);
+      } catch { agyProblem = "AGY usage unavailable; check `agy usage`."; }
+    })().finally(() => { agyQuery = undefined; });
+    return agyQuery;
+  };
+
+  pi.on("session_start", async (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    await Promise.all(providers.map(async (provider) => merge(snapshots[provider], await readCache(cacheFile(provider), Date.now()))));
+    const cachedAgy = windows.map((window) => snapshots.agy[window]);
+    if (cachedAgy.every((value) => value && (value.resetAt === undefined || value.resetAt > Date.now()))) {
+      nextAgy = Math.min(...cachedAgy.map((value) => value?.observedAt ?? 0)) + agyInterval;
+    }
+    show(ctx);
+    void fetchAgy(ctx);
+    const tick = () => {
+      if (shutdown.signal.aborted) return;
+      show(ctx);
+      void fetchAgy(ctx);
+      timer = setTimeout(tick, 15_000);
+      timer.unref();
+    };
+    timer = setTimeout(tick, 15_000);
+    timer.unref();
+  });
+  pi.on("after_provider_response", ({ headers }, ctx) => {
+    if (ctx.mode === "tui" && ctx.model?.provider === "openai-codex") update("codex", codexHeaders(headers, Date.now()), ctx);
+  });
+  pi.on("provider_stream_event", ({ provider, data }, ctx) => {
+    if (ctx.mode === "tui" && provider === "openai-codex") update("codex", codexEvent(data, Date.now()), ctx);
+  });
+  pi.on("model_select", (_event, ctx) => show(ctx));
+  pi.on("session_shutdown", async () => {
+    shutdown.abort();
+    clearTimeout(timer);
+    await Promise.all(Object.values(pending));
+  });
+
+  pi.registerCommand("quota", {
+    description: "Refresh AGY Gemini usage and show last reported quota and reset times",
+    handler: async (_args, ctx) => {
+      if (ctx.mode !== "tui") return;
+      await fetchAgy(ctx, true);
+      const now = Date.now();
+      const details = providers.flatMap((provider) => {
+        const entries = values(provider, now);
+        const name = provider === "codex" ? "Codex" : "AGY Gemini";
+        return entries.length
+          ? entries.map(([window, value]) => `${name} ${quotaText(window, value, now)}${value.resetAt === undefined ? "" : ` (${new Date(value.resetAt).toLocaleString()})`}`)
+          : [`${name}: ${provider === "codex" ? "waiting for quota metadata in a reply" : "no quota snapshot"}`];
+      });
+      if (agyProblem) details.push(agyProblem);
+      ctx.ui.notify(details.join("\n"), "info");
+    },
+  });
+}

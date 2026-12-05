@@ -6,7 +6,11 @@ Everything in this repository is **public-safe**: no API keys, tokens, credentia
 
 ---
 
-## What's Included
+## Pi setup
+
+Use [the Pi workstation guide](docs/pi-migration.md) for the daily workflow and clean-machine setup. Preview with `python3 scripts/apply-pi.py --dry-run`, then run it with `--apply`. This sets up Pi without rewriting the legacy Codex environment below.
+
+## Legacy and shared tooling
 
 | Component | Path in this repo | Installed target |
 | :--- | :--- | :--- |
@@ -22,7 +26,7 @@ Everything in this repository is **public-safe**: no API keys, tokens, credentia
 
 ---
 
-## Quick Start on a New Machine / Laptop
+## Legacy Codex / Antigravity setup on a new machine
 
 ```bash
 git clone https://github.com/mdel2424/local-tooling.git ~/dev/local-tooling

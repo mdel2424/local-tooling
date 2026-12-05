@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Install the portable Pi setup without overwriting existing preferences or Codex files."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Installer:
+    def __init__(self, home, mode):
+        self.home = home
+        self.mode = mode
+        self.agent = home / ".pi/agent"
+        self.incomplete = False
+
+    def report(self, state, path, reason=""):
+        print(f"[{state}] {path}" + (f" ({reason})" if reason else ""))
+        if state in {"missing", "skip", "conflict"}:
+            self.incomplete = True
+
+    def add(self, path, operation):
+        if self.mode == "apply":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            operation()
+            self.report("installed", path)
+        else:
+            self.report("plan" if self.mode == "dry-run" else "missing", path)
+
+    def link(self, source, path):
+        if path.is_symlink() and path.resolve() == source.resolve() and source.exists():
+            self.report("ok", path)
+        elif path.exists() or path.is_symlink():
+            self.report("conflict", path, "existing entry kept")
+        elif not source.exists():
+            self.report("skip", path, f"source not installed: {source}")
+        else:
+            self.add(path, lambda: path.symlink_to(source, target_is_directory=source.is_dir()))
+
+    def json_defaults(self, path, defaults):
+        existing = {}
+        if path.is_symlink():
+            self.report("conflict", path, "config symlink kept")
+            return
+        if path.exists():
+            try:
+                existing = json.loads(path.read_text())
+            except (ValueError, OSError) as exc:
+                self.report("conflict", path, f"unreadable JSON: {exc}")
+                return
+        if not isinstance(existing, dict):
+            self.report("conflict", path, "expected a JSON object")
+            return
+
+        def merge(target, source, prefix=""):
+            changed = False
+            for key, val in source.items():
+                if key not in target:
+                    target[key] = val
+                    changed = True
+                elif key in {"mcpServers", "terminal"} and isinstance(target[key], dict):
+                    changed = merge(target[key], val, f"{key}.") or changed
+                elif target[key] != val:
+                    self.report("kept", path, f"existing {prefix}{key}")
+            return changed
+
+        if not merge(existing, defaults):
+            self.report("ok", path)
+            return
+
+        def write():
+            if path.exists():
+                # Keep distinct backups; these are machine-local and may contain private settings.
+                with tempfile.NamedTemporaryFile(prefix=path.name + ".before-pi-", suffix=".bak", dir=path.parent, delete=False) as backup:
+                    backup.write(path.read_bytes())
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".apply-pi-", dir=path.parent, delete=False) as out:
+                json.dump(existing, out, indent=2)
+                out.write("\n")
+            os.replace(out.name, path)
+
+        self.add(path, write)
+
+    def copy_personal_context(self):
+        source = self.home / ".codex/AGENTS.md"
+        target = self.agent / "AGENTS.md"
+        if any((self.agent / name).exists() for name in ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")) or target.is_symlink():
+            self.report("kept", target, "Pi instructions already exist")
+        elif source.is_file():
+            old = self.home / ".codex/skills/design-taste-frontend/SKILL.md"
+            body = source.read_text().replace(f"`{old}`", "the installed `design-taste-frontend` skill's `SKILL.md`")
+            self.add(target, lambda: target.write_text(body))
+        else:
+            self.report("skip", target, "copy personal instructions from your other machine if needed")
+
+    def install(self):
+        home, agent = self.home, self.agent
+        self.json_defaults(agent / "settings.json", {
+            "defaultThinkingLevel": "high", "terminal": {"showTerminalProgress": True},
+        })
+        self.json_defaults(agent / "keybindings.json", {"tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"]})
+        self.copy_personal_context()
+        for name in ("design-taste-frontend", "diagram-design"):
+            target = agent / "skills" / name
+            source = home / ".codex/skills" / name
+            if (target / "SKILL.md").is_file():
+                self.report("ok", target)
+            elif target.exists() or target.is_symlink():
+                self.report("conflict", target, "existing path kept")
+            elif (home / ".agents/skills" / name / "SKILL.md").is_file():
+                self.report("ok", home / ".agents/skills" / name)
+            elif (source / "SKILL.md").is_file():
+                self.add(target, lambda: shutil.copytree(source, target))
+            else:
+                self.report("skip", target, "install this external skill from its original source or restore your copy")
+        self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")
+        self.link(ROOT / "skills/agy-partner", agent / "skills/agy-partner")
+        self.link(ROOT / "skills/document-workflows", agent / "skills/document-workflows")
+        for extension in ("pi-workflow.ts", "quota-status.ts"):
+            self.link(ROOT / "pi" / extension, agent / "extensions" / extension)
+        self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
+        for name in ("psync", "codex-to-pi"):
+            self.link(home / ".agent-context/tools" / name, home / ".local/bin" / name)
+        self.link(home / ".agent-context/skills/pi-sync-setup", agent / "skills/pi-sync-setup")
+
+        partner = home / "dev/partner-mcp"
+        if (partner / "pyproject.toml").is_file():
+            args = ["run", "--locked", "--directory", str(partner)]
+            self.json_defaults(agent / "mcp.json", {"mcpServers": {"agy-partner": {
+                "command": "uv", "args": [*args, "partner-mcp-agy"], "timeout": 620, "exposure": "direct",
+                "description": "Independent Antigravity review, research, and scoped delegation."}}})
+            if (partner / "src/partner_mcp/server_pi.py").is_file():
+                self.json_defaults(home / ".gemini/config/mcp_config.json", {"mcpServers": {"pi-partner": {
+                    "command": "uv", "args": [*args, "partner-mcp-pi"], "disabled": False}}})
+                self.link(ROOT / "skills/pi-partner", home / ".gemini/config/skills/pi-partner")
+            else:
+                self.report("skip", partner, "update partner-mcp to enable AGY → Pi")
+        else:
+            self.report("skip", partner, "clone partner-mcp to enable the bridge")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--apply", action="store_true")
+    modes.add_argument("--check", action="store_true")
+    modes.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--home", type=Path, default=Path.home())
+    args = parser.parse_args()
+    installer = Installer(args.home.resolve(), "apply" if args.apply else "dry-run" if args.dry_run else "check")
+    installer.install()
+    return int(installer.incomplete and not args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

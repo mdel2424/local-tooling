@@ -1,0 +1,100 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import extension, { agyGemini, codexEvent, codexHeaders, countdown, quotaText } from "../pi/quota-status.ts";
+
+const now = Date.parse("2026-12-05T04:00:00Z");
+const hour = 3_600_000;
+const headers = (at) => ({
+  "x-codex-primary-window-minutes": "300",
+  "x-codex-primary-used-percent": "12.5",
+  "x-codex-primary-reset-at": String((at + 2 * hour) / 1000),
+  "x-codex-secondary-window-minutes": "10080",
+  "x-codex-secondary-used-percent": "42",
+  "x-codex-secondary-reset-at": String((at + 49 * hour) / 1000),
+});
+const agyOutput = (at) => JSON.stringify({ command: { data: { groups: [
+  { buckets: [
+    { id: "gemini-5h", remaining_fraction: 0.88, reset_time: new Date(at + 4 * hour).toISOString() },
+    { id: "gemini-weekly", remaining_fraction: 0.29, reset_time: "1970-01-01T00:00:00Z" },
+  ] },
+  { buckets: [{ id: "3p-weekly", remaining_fraction: 0.9 }] },
+] } } });
+
+test("Codex headers and stream use actual window sizes, not slot order", () => {
+  const short = { window_minutes: 300, used_percent: 12.5, reset_at: (now + 2 * hour) / 1000 };
+  const week = { window_minutes: 10080, used_percent: 42, reset_at: (now + 49 * hour) / 1000 };
+  const fromEvent = codexEvent({ type: "codex.rate_limits", rate_limits: { primary: week, secondary: short } }, now);
+  const fromHeaders = codexHeaders(headers(now), now);
+  assert.deepEqual(fromEvent, fromHeaders);
+  assert.equal(quotaText("5h", fromEvent["5h"], now), "5h 87%/2h");
+  assert.equal(quotaText("wk", fromEvent.wk, now), "wk 58%/2d1h");
+  assert.deepEqual(codexEvent({ type: "codex.rate_limits", metered_limit_name: "other", rate_limits: { primary: short } }, now), {});
+  assert.deepEqual(codexHeaders({ "x-codex-primary-window-minutes": "300", "x-codex-primary-used-percent": " " }, now), {});
+});
+
+test("AGY reads Gemini only and omits unavailable reset time", () => {
+  const data = agyGemini(agyOutput(now), now);
+  assert.equal(quotaText("5h", data["5h"], now), "5h 88%/4h");
+  assert.equal(quotaText("wk", data.wk, now), "wk 29%");
+  assert.deepEqual(agyGemini('{"command":{"data":{"groups":{}}}}', now), {});
+  assert.equal(quotaText("5h", data["5h"], now + 4 * hour), "5h due");
+  assert.equal(countdown(30_000), "<1m");
+  assert.equal(countdown(4.5 * hour), "4h30m");
+});
+
+test("footer caches only quotas, reloads locally, and respects offline", async () => {
+  const home = await mkdtemp(join(tmpdir(), "pi-quota-test-"));
+  const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_OFFLINE", "PI_NO_AGY_USAGE"].map((name) => [name, process.env[name]]));
+  process.env.PI_CODING_AGENT_DIR = home;
+  delete process.env.PI_OFFLINE;
+  delete process.env.PI_NO_AGY_USAGE;
+  let calls = 0;
+  let footer = "";
+  const context = { mode: "tui", model: { provider: "openai-codex" }, ui: {
+    theme: { fg: (_color, text) => text }, setStatus: (_key, text) => { footer = text; }, notify: () => {},
+  } };
+  function start() {
+    const events = {};
+    const commands = {};
+    extension({ on: (name, callback) => { events[name] = callback; }, registerCommand: (name, cmd) => { commands[name] = cmd; },
+      exec: async (cmd, args) => {
+        assert.equal(cmd, "agy");
+        assert.deepEqual(args, ["usage", "--json"]);
+        calls++;
+        return { code: 0, stdout: agyOutput(Date.now()), stderr: "do not persist" };
+      },
+    });
+    return { events, commands };
+  }
+  try {
+    const { events, commands } = start();
+    await events.session_start({}, context);
+    await commands.quota.handler("", context);
+    events.after_provider_response({ headers: headers(Date.now()) }, context);
+    assert.match(footer, /Codex 5h 87%/);
+    assert.match(footer, /AGY 5h 88%/);
+    await events.session_shutdown();
+    for (const provider of ["codex", "agy"]) {
+      const data = JSON.parse(await readFile(join(home, `quota-${provider}.json`), "utf8"));
+      assert.deepEqual(Object.keys(data).sort(), ["5h", "wk"]);
+      assert.ok(Object.values(data).every((entry) => Object.keys(entry).every((key) => ["remaining", "observedAt", "resetAt"].includes(key))));
+    }
+    process.env.PI_OFFLINE = "1";
+    const before = calls;
+    const offline = start();
+    await offline.events.session_start({}, context);
+    await offline.commands.quota.handler("", context);
+    assert.match(footer, /Codex 5h 87%.*AGY 5h 88%/);
+    assert.equal(calls, before);
+    await offline.events.session_shutdown();
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(home, { recursive: true, force: true });
+  }
+});
