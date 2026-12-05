@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const windows = ["5h", "wk"] as const;
@@ -109,7 +109,49 @@ async function readCache(file: string, now: number): Promise<Snapshot> {
   return result;
 }
 
-export default function (pi: ExtensionAPI) {
+type WidthTools = Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth">;
+
+function footerRows(width: number, left: string, model: string, badges: string[], tools: WidthTools): string[] {
+  const { truncateToWidth: clip, visibleWidth: columns } = tools;
+  const separator = " · ";
+  const leftReserve = Math.min(12, columns(left));
+  let inline = 0;
+  let right = model;
+  for (const badge of badges) {
+    const combined = right + separator + badge;
+    if (columns(combined) + (leftReserve ? leftReserve + 2 : 0) > width) break;
+    right = combined;
+    inline += 1;
+  }
+  right = clip(right, width);
+  const leftRoom = width - columns(right) - 2;
+  const visibleLeft = leftRoom > 0 ? clip(left, leftRoom) : "";
+  const align = (line: string, prefix = "") => prefix + " ".repeat(Math.max(0, width - columns(prefix) - columns(line))) + line;
+  const lines = [align(right, visibleLeft)];
+  let overflow = "";
+  for (const badge of badges.slice(inline)) {
+    const combined = overflow ? overflow + separator + badge : badge;
+    if (overflow && columns(combined) > width) {
+      lines.push(align(clip(overflow, width)));
+      overflow = badge;
+    } else {
+      overflow = combined;
+    }
+  }
+  if (overflow) lines.push(align(clip(overflow, width)));
+  return lines;
+}
+
+function shortenNumber(count: number): string {
+  if (count < 1000) return String(count);
+  if (count < 10_000) return `${(count / 1000).toFixed(1)}k`;
+  if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
+  return `${(count / 1_000_000).toFixed(1)}M`;
+}
+
+const plain = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, " ");
+
+export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTools> = () => import("@earendil-works/pi-tui")) {
   const cacheRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
   const cacheFile = (provider: Provider) => join(cacheRoot, `quota-${provider}.json`);
   const snapshots: Record<Provider, Snapshot> = { codex: {}, agy: {} };
@@ -119,6 +161,7 @@ export default function (pi: ExtensionAPI) {
   let nextAgy = 0;
   let agyQuery: Promise<void> | undefined;
   let agyProblem = "";
+  let redrawFooter = () => {};
   const agyEnabled = () => process.env.PI_NO_AGY_USAGE !== "1" && process.env.PI_OFFLINE !== "1";
 
   const save = (provider: Provider, update: Snapshot) => {
@@ -139,34 +182,90 @@ export default function (pi: ExtensionAPI) {
     return value && now - value.observedAt <= maxAge ? [[window, value] as const] : [];
   });
 
-  const show = (ctx: ExtensionContext) => {
-    if (ctx.mode !== "tui" || shutdown.signal.aborted) return;
-    const now = Date.now();
-    const lines = providers.flatMap((provider) => {
+  const quotaBadges = (ctx: ExtensionContext, theme: ExtensionContext["ui"]["theme"], now: number) =>
+    providers.flatMap((provider) => {
       const entries = values(provider, now);
       if (!entries.length) {
         return provider === "codex" && ctx.model?.provider === "openai-codex"
-          ? [ctx.ui.theme.fg("dim", "Codex: after first reply")] : [];
+          ? [theme.fg("dim", "Codex: after first reply")] : [];
       }
       const label = provider === "codex" ? "Codex" : "AGY";
       const stats = entries.map(([window, value]) => {
         const color = value.remaining <= 10 && (value.resetAt === undefined || value.resetAt > now) ? "warning" : "dim";
         const stale = now - value.observedAt > agyInterval ? "~" : "";
-        return ctx.ui.theme.fg(color, stale + quotaText(window, value, now));
+        return theme.fg(color, stale + quotaText(window, value, now));
       });
-      return [`${ctx.ui.theme.fg("accent", label)} ${stats.join(" ")}`];
+      return [`${theme.fg("accent", label)} ${stats.join(" ")}`];
     });
-    ctx.ui.setStatus("00-quotas", lines.join(" · ") || undefined);
+
+  const installFooter = async (ctx: ExtensionContext) => {
+    const widths = await loadWidthTools();
+    if (shutdown.signal.aborted) return;
+    ctx.ui.setFooter((tui, theme, data) => {
+      redrawFooter = () => tui.requestRender();
+      const unsubscribe = data.onBranchChange(redrawFooter);
+      let lastLeaf: string | null | undefined;
+      let lastModel: ExtensionContext["model"];
+      let left = "";
+      return {
+        invalidate() { lastLeaf = undefined; },
+        dispose() { unsubscribe(); redrawFooter = () => {}; },
+        render(width) {
+          if (width < 1 || shutdown.signal.aborted) return [];
+          const session = ctx.sessionManager;
+          const model = ctx.model;
+          const leaf = session.getLeafId();
+          if (lastLeaf !== leaf || lastModel !== model) {
+            lastLeaf = leaf;
+            lastModel = model;
+            let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0;
+            for (const entry of session.getEntries()) {
+              const usage = entry.type === "message"
+                ? (entry.message.role === "assistant" || entry.message.role === "toolResult" ? entry.message.usage : undefined)
+                : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary" ? entry.usage : undefined);
+              if (!usage) continue;
+              input += usage.input;
+              output += usage.output;
+              cacheRead += usage.cacheRead;
+              cacheWrite += usage.cacheWrite;
+              cost += usage.cost.total;
+            }
+            const context = ctx.getContextUsage();
+            const used = context?.percent;
+            const limit = context?.contextWindow ?? model?.contextWindow;
+            const contextText = limit ? `${used == null ? "?" : `${used.toFixed(1)}%`}/${shortenNumber(limit)}` : "";
+            left = [contextText && theme.fg((used ?? 0) > 90 ? "error" : (used ?? 0) > 70 ? "warning" : "dim", contextText),
+              input && `↑${shortenNumber(input)}`, output && `↓${shortenNumber(output)}`,
+              cacheRead && `R${shortenNumber(cacheRead)}`, cacheWrite && `W${shortenNumber(cacheWrite)}`,
+              cost && `$${cost.toFixed(3)}`].filter(Boolean).join(" ");
+          }
+
+          const fromHome = relative(homedir(), ctx.cwd);
+          const cwd = isAbsolute(fromHome) || fromHome === ".." || fromHome.startsWith(`..${sep}`)
+            ? ctx.cwd : (fromHome ? `~${sep}${fromHome}` : "~");
+          const branch = data.getGitBranch();
+          const name = session.getSessionName();
+          const cwdLine = plain(`${cwd}${branch ? ` (${branch})` : ""}${name ? ` • ${name}` : ""}`);
+          const effort = model?.reasoning ? ` • ${ctx.thinkingLevel ?? "off"}` : "";
+          const modelLine = theme.fg("dim", plain((model?.id ?? "no-model") + effort));
+          const rows = footerRows(width, left, modelLine, quotaBadges(ctx, theme, Date.now()), widths);
+          const statuses = [...data.getExtensionStatuses().entries()].sort(([a], [b]) => a.localeCompare(b))
+            .map(([, text]) => text.replace(/[\r\n\t]/g, " ").trim()).filter(Boolean).join(" ");
+          return [widths.truncateToWidth(theme.fg("dim", cwdLine), width), ...rows,
+            ...(statuses ? [widths.truncateToWidth(statuses, width)] : [])];
+        },
+      };
+    });
   };
 
-  const update = (provider: Provider, snapshot: Snapshot, ctx: ExtensionContext) => {
+  const update = (provider: Provider, snapshot: Snapshot) => {
     if (!Object.keys(snapshot).length || shutdown.signal.aborted) return;
     merge(snapshots[provider], snapshot);
-    show(ctx);
+    redrawFooter();
     save(provider, snapshot);
   };
 
-  const fetchAgy = (ctx: ExtensionContext, force = false): Promise<void> => {
+  const fetchAgy = (force = false): Promise<void> => {
     if (agyQuery) return agyQuery;
     if (!agyEnabled() || shutdown.signal.aborted || (!force && Date.now() < nextAgy)) return Promise.resolve();
     nextAgy = Date.now() + agyInterval;
@@ -178,7 +277,7 @@ export default function (pi: ExtensionAPI) {
         });
         const snapshot = result.code === 0 && !result.truncated ? agyGemini(result.stdout, Date.now()) : {};
         agyProblem = Object.keys(snapshot).length ? "" : "AGY usage unavailable; check `agy usage`.";
-        update("agy", snapshot, ctx);
+        update("agy", snapshot);
       } catch { agyProblem = "AGY usage unavailable; check `agy usage`."; }
     })().finally(() => { agyQuery = undefined; });
     return agyQuery;
@@ -191,12 +290,12 @@ export default function (pi: ExtensionAPI) {
     if (cachedAgy.every((value) => value && (value.resetAt === undefined || value.resetAt > Date.now()))) {
       nextAgy = Math.min(...cachedAgy.map((value) => value?.observedAt ?? 0)) + agyInterval;
     }
-    show(ctx);
-    void fetchAgy(ctx);
+    await installFooter(ctx);
+    void fetchAgy();
     const tick = () => {
       if (shutdown.signal.aborted) return;
-      show(ctx);
-      void fetchAgy(ctx);
+      redrawFooter();
+      void fetchAgy();
       timer = setTimeout(tick, 15_000);
       timer.unref();
     };
@@ -204,12 +303,13 @@ export default function (pi: ExtensionAPI) {
     timer.unref();
   });
   pi.on("after_provider_response", ({ headers }, ctx) => {
-    if (ctx.mode === "tui" && ctx.model?.provider === "openai-codex") update("codex", codexHeaders(headers, Date.now()), ctx);
+    if (ctx.mode === "tui" && ctx.model?.provider === "openai-codex") update("codex", codexHeaders(headers, Date.now()));
   });
   pi.on("provider_stream_event", ({ provider, data }, ctx) => {
-    if (ctx.mode === "tui" && provider === "openai-codex") update("codex", codexEvent(data, Date.now()), ctx);
+    if (ctx.mode === "tui" && provider === "openai-codex") update("codex", codexEvent(data, Date.now()));
   });
-  pi.on("model_select", (_event, ctx) => show(ctx));
+  pi.on("model_select", () => redrawFooter());
+  pi.on("thinking_level_select", () => redrawFooter());
   pi.on("session_shutdown", async () => {
     shutdown.abort();
     clearTimeout(timer);
@@ -220,7 +320,7 @@ export default function (pi: ExtensionAPI) {
     description: "Refresh AGY Gemini usage and show last reported quota and reset times",
     handler: async (_args, ctx) => {
       if (ctx.mode !== "tui") return;
-      await fetchAgy(ctx, true);
+      await fetchAgy(true);
       const now = Date.now();
       const details = providers.flatMap((provider) => {
         const entries = values(provider, now);

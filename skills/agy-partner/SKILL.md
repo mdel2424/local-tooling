@@ -1,42 +1,15 @@
 ---
 name: agy-partner
-description: Collaborate with Antigravity (agy) as an independent read-only cross-model partner via partner-mcp-agy for blind code reviews, architecture stress-testing, and literature review / research critiques.
+description: Proactively ask Antigravity for a quick second opinion when it can improve a hard diagnosis, a design decision, or a consequential review. Use collaboration for alternatives and adversarial review for realistic counterexamples. Skip routine work or when the user asks to work solo.
 ---
 
-# Antigravity (`agy`) Cross-Model Partner Protocol
+# AGY second opinion
 
-Use the `partner-mcp-agy` MCP tools (`review_diff_with_agy`, `critique_with_agy`, `ask_agy`) for independent review and 2–3 rounds of cross-examination. In Pi the tools are prefixed `mcp__agy_partner__`; calls require interactive approval.
+Use `consult_agy` (in Pi, `mcp__agy_partner__consult_agy`) without waiting to be asked when a separate view could change the next step. Skip trivia, small predictable edits, and already-verified answers.
 
-## Core Rules
-- **Stay blind on Round 1:** Never lead `agy` toward your conclusions or paste defensive justifications on Round 1.
-- **Verify locally before accepting:** Treat every finding from `agy` as a hypothesis until you verify it against actual code, tests, papers, or citations.
-- **Cap debates at 3 rounds:** Reuse `conversation_id` via `ask_agy` to challenge or refine findings, and stop by Round 3 (when the tool includes a convergence note). Escalate unresolved tradeoffs directly to the user.
-- **Read-only reviews:** `agy` uses plan mode for review, critique, and debate. Share only the files and diff scope needed; exclude untracked files unless the user wants them reviewed. You remain responsible for verification.
+- **Collaborate** when stuck or choosing among approaches. Give one short question and ask for a different angle, diagnostic, or tradeoff. Keep working on your own checks in parallel when practical.
+- **Challenge** when a design, migration, risky fix, or review finding needs stress-testing. Give the goal and key constraints, not your conclusion. Ask for the strongest realistic failure mode and how to verify it.
 
-## Protocol 1: Code Review (Git Repositories)
-1. **Round 1 — Blind Diff Review:**
-   - Call `review_diff_with_agy(goal=..., cwd=..., ref=..., include_untracked=False, focus=...)`.
-   - Provide only the concise `goal` and relevant `focus` areas (e.g., `["security", "edge-cases", "concurrency", "architecture"]`). Do not explain why you wrote the code that way.
-2. **Local Verification:**
-   - Inspect every file/line cited by `agy`. Separate confirmed defects from false positives or design tradeoffs.
-3. **Rounds 2–3 — Targeted Debate (if needed):**
-   - Call `ask_agy(prompt=..., cwd=..., conversation_id=<id>)` with concrete evidence (code snippets, invariants, test results) to push back on false positives or probe edge cases on real defects.
-4. **Synthesize for the User:**
-   - Fix confirmed issues (or propose fixes if in review-only mode).
-   - Report: confirmed findings & resolutions, rejected false positives (briefly why), and any unresolved architectural tradeoffs needing the user's call.
+One call is usually enough. Use a short, non-sensitive summary, not credentials, private source, drafts, or raw logs. Treat AGY's answer as a hypothesis: verify locally, resolve disagreements with evidence, and do not loop. Follow up once only if it could change the decision. If AGY is unavailable or declined, continue solo.
 
-## Protocol 2: Literature Review, Research & Technical Writing (Git or Non-Git Folders)
-1. **Round 1 — Blind Critique:**
-   - Call `critique_with_agy(objective=..., cwd=..., draft=..., files=[...], focus=..., enable_web_search=True)`.
-   - Pass local PDFs, Markdown/LaTeX notes, or `.bib` files via `files` instead of pasting huge documents into `draft`.
-   - Typical `focus` values: `["missing-literature", "unsupported-claims", "methodology-gaps", "counterarguments", "citation-accuracy"]`.
-2. **Cross-Check Evidence:**
-   - Verify suggested papers, citation claims, and methodology critiques against local notes and primary sources.
-3. **Rounds 2–3 — Cross-Examination:**
-   - Call `ask_agy(prompt=..., cwd=..., conversation_id=<id>, enable_web_search=True)` to test strongest counterarguments, check whether specific omitted works actually contradict the thesis, or refine methodological boundaries.
-4. **Synthesize for the User:**
-   - Present: **consensus points**, **verified literature/evidence gaps**, **unverified claims needing primary-source checks**, and **open disagreements** between models.
-
-## Scoped delegation
-
-Use `delegate_to_agy` only when explicitly asked to hand off a role (`orchestrator`, `explorer`, `coder`, or `verifier`). Give it the workspace and clear acceptance criteria. Coder and verifier mode can execute commands and change files. Inspect the resulting diff even on failure, verify tests independently, and record a short handoff summary with workspace-relative paths and next steps in the current session.
+Escalate only when needed: `review_diff_with_agy` for an actual diff (exclude untracked files by default), `ask_agy` or `critique_with_agy` for named files or web research, and `delegate_to_agy` for a scoped handoff. These require approval in Pi. Coder and verifier roles can run commands; check their work and any changes yourself.

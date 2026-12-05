@@ -52,10 +52,20 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
   delete process.env.PI_OFFLINE;
   delete process.env.PI_NO_AGY_USAGE;
   let calls = 0;
-  let footer = "";
-  const context = { mode: "tui", model: { provider: "openai-codex" }, ui: {
-    theme: { fg: (_color, text) => text }, setStatus: (_key, text) => { footer = text; }, notify: () => {},
-  } };
+  let redraws = 0;
+  let footer;
+  const theme = { fg: (_color, text) => text };
+  const widthTools = { visibleWidth: (text) => text.length, truncateToWidth: (text, width) => text.slice(0, width) };
+  const digits = { input: 1200, output: 90, cacheRead: 800, cacheWrite: 0, cost: { total: 0.005 } };
+  const context = {
+    mode: "tui", cwd: "/work/project", model: { provider: "openai-codex", id: "gpt-test", reasoning: true }, thinkingLevel: "high",
+    getContextUsage: () => ({ percent: 7.5, contextWindow: 200_000 }),
+    sessionManager: { getLeafId: () => "entry", getSessionName: () => "Review",
+      getEntries: () => [{ type: "message", message: { role: "assistant", usage: digits } }] },
+    ui: { setFooter: (make) => { footer = make({ requestRender: () => { redraws++; } }, theme, {
+      getGitBranch: () => "main", onBranchChange: () => () => {}, getExtensionStatuses: () => new Map([["other", "Other status"]]),
+    }); }, notify: () => {} },
+  };
   function start() {
     const events = {};
     const commands = {};
@@ -66,7 +76,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
         calls++;
         return { code: 0, stdout: agyOutput(Date.now()), stderr: "do not persist" };
       },
-    });
+    }, async () => widthTools);
     return { events, commands };
   }
   try {
@@ -74,8 +84,20 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     await events.session_start({}, context);
     await commands.quota.handler("", context);
     events.after_provider_response({ headers: headers(Date.now()) }, context);
-    assert.match(footer, /Codex 5h 87%/);
-    assert.match(footer, /AGY 5h 88%/);
+    const wide = footer.render(120);
+    assert.match(wide[0], /\/work\/project \(main\) • Review/);
+    assert.match(wide[1], /^7\.5%\/200k ↑1\.2k ↓90 R800 \$0\.005 .*gpt-test • high · Codex 5h 87%.* · AGY 5h 88%/);
+    assert.equal(wide[1].length, 120);
+    assert.equal(wide[2], "Other status");
+    const narrow = footer.render(75);
+    assert.match(narrow[1], /gpt-test • high · Codex 5h 87%/);
+    assert.match(narrow[2], /^ +AGY 5h 88%/);
+    assert.equal(narrow[2].length, 75);
+    assert.ok(footer.render(16).every((line) => line.length <= 16));
+    context.thinkingLevel = "low";
+    events.thinking_level_select({}, context);
+    assert.match(footer.render(120)[1], /gpt-test • low/);
+    assert.ok(redraws >= 3);
     await events.session_shutdown();
     for (const provider of ["codex", "agy"]) {
       const data = JSON.parse(await readFile(join(home, `quota-${provider}.json`), "utf8"));
@@ -87,7 +109,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     const offline = start();
     await offline.events.session_start({}, context);
     await offline.commands.quota.handler("", context);
-    assert.match(footer, /Codex 5h 87%.*AGY 5h 88%/);
+    assert.match(footer.render(120)[1], /Codex 5h 87%.*AGY 5h 88%/);
     assert.equal(calls, before);
     await offline.events.session_shutdown();
   } finally {

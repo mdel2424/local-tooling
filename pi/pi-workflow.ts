@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const readOnly = new Set(["read", "grep", "find", "ls"]);
+const agyConsult = "mcp__agy_partner__consult_agy";
+const agyGuidance = `When available, use ${agyConsult} by default if a second opinion could materially improve a nontrivial task: collaborate on a stuck diagnosis or a choice between approaches, or challenge a risky design, migration, or proposed fix. One short non-sensitive question; verify the answer yourself. Skip routine tasks and honor requests to work solo. For file-backed reviews or edits, use the agy-partner skill and approval flow.`;
 
 export default function (pi: ExtensionAPI) {
   let inhibitor: ChildProcess | undefined;
@@ -14,10 +16,19 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("supervised", { type: "boolean", default: false,
     description: "Confirm model tool calls other than built-in file inspection (not a sandbox)" });
 
+  pi.on("before_agent_start", ({ systemPromptOptions }) => {
+    const rules = systemPromptOptions.promptGuidelines ??= [];
+    if (!rules.includes(agyGuidance)) rules.push(agyGuidance);
+  });
+
   pi.on("tool_call", async (event, ctx) => {
     const agy = event.toolName.startsWith("mcp__agy_partner__");
-    if (!agy) {
-      if (!pi.getFlag("supervised")) return;
+    const supervised = pi.getFlag("supervised");
+    if (agy && !supervised && event.toolName === agyConsult) {
+      const hints = pi.getAllTools().find((tool) => tool.name === agyConsult)?.annotations;
+      if (hints?.readOnlyHint === true && hints.destructiveHint === false) return;
+    } else if (!agy) {
+      if (!supervised) return;
       const tool = pi.getAllTools().find((item) => item.name === event.toolName);
       if (tool?.sourceInfo?.source === "builtin" && readOnly.has(event.toolName)) return;
     }
