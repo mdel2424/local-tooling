@@ -13,7 +13,7 @@ function captureState(stdout: string): CaptureState | undefined {
 export default function hexDictationStatus(pi: ExtensionAPI) {
   let stop: (() => void) | undefined;
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     stop?.();
     if (ctx.mode !== "tui") return;
 
@@ -21,13 +21,15 @@ export default function hexDictationStatus(pi: ExtensionAPI) {
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let shown: CaptureState | undefined;
+    let redrawEditor: (() => void) | undefined;
+    const badge = () => shown === "recording" ? ctx.ui.theme.fg("error", "● Recording")
+      : shown === "transcribing" ? ctx.ui.theme.fg("muted", "Transcribing…") : undefined;
     const render = (state: CaptureState | undefined) => {
       const active = state === "idle" ? undefined : state;
       if (shown === active) return;
       shown = active;
-      const theme = ctx.ui.theme;
-      ctx.ui.setStatus(key, active === "recording" ? theme.fg("error", "● Recording")
-        : active === "transcribing" ? theme.fg("dim", "Transcribing…") : undefined);
+      if (redrawEditor) redrawEditor();
+      else ctx.ui.setStatus(key, badge());
     };
 
     const poll = async () => {
@@ -52,7 +54,31 @@ export default function hexDictationStatus(pi: ExtensionAPI) {
       render(undefined);
       stop = undefined;
     };
-    void poll();
+
+    // Don't replace another extension's editor. Keep the footer as a fallback.
+    if (!ctx.ui.getEditorComponent()) {
+      try {
+        const [{ CustomEditor }, { visibleWidth }] = await Promise.all([
+          import("@earendil-works/pi-coding-agent"), import("@earendil-works/pi-tui"),
+        ]);
+        if (signal.aborted) return;
+        if (!ctx.ui.getEditorComponent()) {
+          class DictationEditor extends CustomEditor {
+            protected renderTopBorder(width: number, hiddenLineCount: number): string {
+              const label = badge();
+              const remaining = label ? width - visibleWidth(label) - 4 : width;
+              if (!label || remaining < 20) return super.renderTopBorder(width, hiddenLineCount);
+              return super.renderTopBorder(remaining, hiddenLineCount) + ` ${label} ` + this.borderColor("──");
+            }
+          }
+          ctx.ui.setEditorComponent((tui, theme, keybindings) => {
+            redrawEditor = () => tui.requestRender();
+            return new DictationEditor(tui, theme, keybindings, { embedWorkingStatus: true });
+          });
+        }
+      } catch { /* Keep the footer if the editor API is unavailable. */ }
+    }
+    if (!signal.aborted) void poll();
   });
 
   pi.on("session_shutdown", () => stop?.());

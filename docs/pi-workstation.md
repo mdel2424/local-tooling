@@ -28,7 +28,7 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 
 In fullscreen Pi, the top line pins the user prompt for the part of the transcript you're reading. **Page Up/Down** jump between messages; **Alt+Page Up/Down** scroll by page. **Ctrl+O** expands or collapses tool details, and clicking a finished tool row expands just that row. **Ctrl+T** toggles thinking blocks.
 
-Fresh installs leave terminal progress off. If Kitty still shows a busy glyph before the title on an existing install, set **Terminal progress** to `false` in Pi's `/settings`.
+Fresh installs use the terminal's typing cursor and leave terminal progress off. In an existing Pi, use `/settings` to turn on **Show hardware cursor** or turn off **Terminal progress**. Kitty controls the cursor's blink.
 
 ## `/btw` side conversations
 
@@ -44,7 +44,7 @@ Start Pi or run `/reload`, then try `/btw <question>`.
 
 Install [Hex](https://github.com/anomalyco/hex/blob/dev/docs/linux.md) separately and put `hex` on `PATH`. Open Hex and choose **Parakeet Unified English** for local transcription. On GNOME Wayland, approve the shortcut and paste permissions when prompted, then enable **Terminal paste** for Pi. Review the transcript before pressing **Enter**.
 
-`apply-pi.py` links a Pi extension that shows **● Recording** and **Transcribing…** in the footer. It reads local capture status only; Hex still handles the microphone and paste.
+`apply-pi.py` links a Pi extension that shows **● Recording** and **Transcribing…** on the prompt's top border (in the footer if another extension supplies an editor). It reads local capture status only; Hex still handles the microphone and paste.
 
 ## Optional usage reports
 
@@ -52,3 +52,5 @@ Install [Hex](https://github.com/anomalyco/hex/blob/dev/docs/linux.md) separatel
 - **Pi and standalone Antigravity together:** [Tokscale](https://github.com/junhoyeo/tokscale) reads local Pi and Antigravity CLI history. After installing it separately, run `tokscale --offline --client pi,antigravity-cli`. It reports tokens by time and model, but effort attribution depends on what each client logged.
 
 These reports count recorded tokens; `/quota` and `agy usage` show remaining account quota and resets, not what each conversation consumed.
+
+Pi keeps new interactive Codex prompts in the editor when the latest known five-hour or weekly quota is below 10%. It ignores expired or missing readings and does not interrupt an in-flight turn. AGY is a separate agent, not a Pi model provider: run `agy` in the workspace to continue there. Pi does not forward prompts automatically. To override deliberately, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.

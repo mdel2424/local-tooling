@@ -88,6 +88,18 @@ export function quotaText(window: Window, value: Quota, now: number): string {
   return `${window} ${pct}%${value.resetAt === undefined ? "" : `/${countdown(value.resetAt - now)}`}`;
 }
 
+export function lowCodexWindows(snapshot: Snapshot, now: number) {
+  return windows.flatMap((window) => {
+    const value = snapshot[window];
+    if (!value || value.remaining >= 10) return [];
+    const duration = (window === "5h" ? 300 : 10080) * minute;
+    const age = now - value.observedAt;
+    const current = age >= -minute && age <= duration &&
+      (value.resetAt !== undefined ? value.resetAt > now : age <= 5 * minute);
+    return current ? [`${window} ${Math.floor(value.remaining)}%`] : [];
+  });
+}
+
 function merge(current: Snapshot, incoming: Snapshot) {
   for (const window of windows) {
     const value = incoming[window];
@@ -321,6 +333,17 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     };
     timer = setTimeout(tick, 15_000);
     timer.unref();
+  });
+  pi.on("input", async (event, ctx) => {
+    if (ctx.mode !== "tui" || event.source !== "interactive" || ctx.model?.provider !== chatgptProvider ||
+        process.env.PI_ALLOW_LOW_CODEX === "1") return;
+    const now = Date.now();
+    merge(snapshots.chatgpt, await readCache(cacheFile("chatgpt"), now));
+    const low = lowCodexWindows(snapshots.chatgpt, now);
+    if (!low.length) return;
+    if (!ctx.ui.getEditorText()) ctx.ui.setEditorText(event.text);
+    ctx.ui.notify(`Codex paused (${low.join(", ")}). Run agy in this workspace or switch with /model.`, "warning");
+    return { action: "handled" };
   });
   pi.on("after_provider_response", ({ headers }, ctx) => {
     if (ctx.mode === "tui" && ctx.model?.provider === chatgptProvider) update("chatgpt", chatgptHeaders(headers, Date.now()));

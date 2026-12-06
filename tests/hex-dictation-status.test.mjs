@@ -10,6 +10,8 @@ function setup(exec, mode = "tui") {
   const statuses = [];
   const context = { mode, ui: {
     theme: { fg: (_color, value) => value },
+    getEditorComponent: () => () => {},
+    setEditorComponent: () => assert.fail("must not replace another extension's editor"),
     setStatus: (key, value) => {
       assert.equal(key, "hex-dictation");
       statuses.push(value);

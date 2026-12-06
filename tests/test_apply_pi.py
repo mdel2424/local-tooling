@@ -66,7 +66,7 @@ class PiInstallTests(unittest.TestCase):
             self.assertTrue(rc.startswith("# existing shell config\n"))
             self.assertIn('. "$HOME/.config/agent-sync/presume.sh"', rc)
         self.assertEqual(json.loads(cfg.read_text()), {
-            **defaults, "defaultThinkingLevel": "high", "hideThinkingBlock": True,
+            **defaults, "defaultThinkingLevel": "high", "hideThinkingBlock": True, "showHardwareCursor": True,
             "terminal": {"trueColor": False, "showTerminalProgress": False},
         })
         keys = json.loads((self.agent / "keybindings.json").read_text())

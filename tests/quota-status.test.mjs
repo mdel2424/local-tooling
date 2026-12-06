@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import extension, { agyGemini, chatgptEvent, chatgptHeaders, countdown, quotaText } from "../pi/quota-status.ts";
+import extension, { agyGemini, chatgptEvent, chatgptHeaders, countdown, lowCodexWindows, quotaText } from "../pi/quota-status.ts";
 
 const now = Date.parse("2026-12-05T04:00:00Z");
 const hour = 3_600_000;
@@ -43,6 +43,49 @@ test("AGY reads Gemini only and omits unavailable reset time", () => {
   assert.equal(quotaText("5h", data["5h"], now + 4 * hour), "5h due");
   assert.equal(countdown(30_000), "<1m");
   assert.equal(countdown(4.5 * hour), "4h30m");
+});
+
+test("Codex cutoff is strictly below 10% and does not use expired or stale windows", () => {
+  const entry = (remaining, resetAt = now + hour, observedAt = now) => ({ remaining, resetAt, observedAt });
+  assert.deepEqual(lowCodexWindows({ "5h": entry(10), wk: entry(9.9) }, now), ["wk 9%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(4) }, now), ["5h 0%", "wk 4%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(2, now), wk: entry(1, now + hour, now - 169 * hour) }, now), []);
+  assert.deepEqual(lowCodexWindows({ "5h": { remaining: 3, observedAt: now - 10 * 60_000 } }, now), []);
+});
+
+test("guard preserves a blocked Pi draft and neither calls AGY nor blocks another model", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-codex-cutoff-"));
+  const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((name) => [name, process.env[name]]));
+  t.after(async () => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.PI_ALLOW_LOW_CODEX;
+  const at = Date.now();
+  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 7, observedAt: at, resetAt: at + hour } }));
+  const events = {};
+  let draft = "";
+  let warning = "";
+  extension({ on: (name, callback) => { events[name] = callback; }, registerCommand: () => {},
+    exec: () => assert.fail("the guard must not send the draft or launch a command"),
+  });
+  const ctx = { mode: "tui", model: { provider: "openai-codex" }, ui: {
+    getEditorText: () => draft,
+    setEditorText: (text) => { draft = text; },
+    notify: (message) => { warning = message; },
+  } };
+  const event = { source: "interactive", text: "Review this draft." };
+  assert.deepEqual(await events.input(event, ctx), { action: "handled" });
+  assert.equal(draft, event.text);
+  assert.match(warning, /Codex paused \(wk 7%\).*agy/);
+  assert.equal(await events.input(event, { ...ctx, model: { provider: "anthropic" } }), undefined);
+  assert.equal(await events.input(event, { ...ctx, mode: "rpc" }), undefined);
+  process.env.PI_ALLOW_LOW_CODEX = "1";
+  assert.equal(await events.input(event, ctx), undefined);
 });
 
 test("footer caches only quotas, reloads locally, and respects offline", async () => {
