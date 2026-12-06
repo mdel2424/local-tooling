@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import select
 import shutil
 import signal
 import subprocess
@@ -27,7 +28,7 @@ class LaunchTests(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.root), PATH=f"{self.bin}:{os.environ['PATH']}",
                         PI_CODING_AGENT_DIR=str(self.repo.parent), PI_CODING_AGENT_SESSION_DIR="", PSYNC_DISABLE="",
                         PSYNC_PI_BIN=str(self.bin / "raw-pi"), MOCK_REMOTE=str(self.remote), REAL_GIT=self.git,
-                        TEST_ROOT=str(self.root), TEST_PATH=self.path,
+                        TEST_ROOT=str(self.root), TEST_PATH=self.path, LC_ALL="C",
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
                         GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.test",
                         GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.test")
@@ -43,6 +44,10 @@ case " $* " in
         if [ -f "$TEST_ROOT/offline" ]; then
             echo "fixture network failure" >&2
             exit 1
+        fi
+        if [ -f "$TEST_ROOT/pause-push" ]; then
+            printf 'Writing fixture objects: 50%%\\r' >&2
+            while [ -f "$TEST_ROOT/pause-push" ]; do sleep 0.05; done
         fi ;;
 esac
 case " $* " in
@@ -111,11 +116,12 @@ finish()
         pid, master = pty.fork()
         if not pid:
             os.chdir(self.root)
-            os.execve(self.bin / name, [name, *args], {**self.env, "WAIT_FOR_EXIT": "1" if event else "0"})
+            wait = event in ("hangup", "kill-wrapper")
+            os.execve(self.bin / name, [name, *args], {**self.env, "WAIT_FOR_EXIT": "1" if wait else "0"})
         status = None
         try:
             self.await_true((self.root / "ready").exists)
-            if event:
+            if event in ("hangup", "kill-wrapper"):
                 self.assertNotIn('"flushed"', self.remote_content(), "must not push before Pi flushes the file")
             if event == "hangup":
                 os.close(master)
@@ -123,6 +129,19 @@ finish()
             elif event == "kill-wrapper":
                 os.kill(pid, signal.SIGKILL)
                 (self.root / "release").touch()
+            elif event == "hangup-during-push":
+                output = bytearray()
+
+                def transfer_visible():
+                    if select.select([master], [], [], 0)[0]:
+                        output.extend(os.read(master, 4096))
+                    return b"Writing fixture objects: 50%\r" in output
+
+                self.await_true(transfer_visible)
+                self.assertFalse(self.remote_content(), "progress must appear before Git finishes")
+                os.close(master)
+                master = None
+                (self.root / "pause-push").unlink()
             _, status = self.await_true(lambda: (r := os.waitpid(pid, os.WNOHANG))[0] and r)
             if event is None:
                 output = bytearray()
@@ -135,6 +154,8 @@ finish()
                 self.terminal_output = output.decode()
             return os.waitstatus_to_exitcode(status)
         finally:
+            if event == "hangup-during-push":
+                (self.root / "pause-push").unlink(missing_ok=True)
             if master is not None:
                 os.close(master)
             if status is None:
@@ -172,12 +193,16 @@ finish()
         self.seed_remote()
         output = self.run_cli("psync", "pull").stderr
         self.assertIn("psync: Pulling sessions...", output)
+        self.assertRegex(output, r"main\s+-> origin/main")
+        self.assertIn("Counting objects:", output)
         self.assertIn("psync: Pulled session updates.", output)
         self.assertIn("psync: No remote updates.", self.run_cli("psync", "pull").stderr)
         with (self.repo / self.path).open("a") as stream:
             stream.write('"flushed"\n')
         output = self.run_cli("psync", "push").stderr
         self.assertIn("psync: Pushing sessions...", output)
+        self.assertIn("Pushing to ", output)
+        self.assertIn("Writing objects:", output)
         self.assertIn("psync: Pushed session updates.", output)
         self.assertIn('"flushed"', self.remote_content())
         self.assertIn("psync: Nothing to push.", self.run_cli("psync", "push").stderr)
@@ -193,6 +218,14 @@ finish()
         self.assertEqual(json.loads((self.root / "argv").read_text()), [str(self.root), "-c"])
         log = self.repo / ".git/psync-terminal-close.log"
         self.await_true(lambda: log.exists() and "Pushed session updates." in log.read_text())
+        self.assertIn('"flushed"', self.remote_content())
+
+    def test_live_git_progress_survives_closing_terminal_mid_push(self):
+        (self.root / "pause-push").touch()
+        self.run_terminal("pi", event="hangup-during-push")
+        log = self.repo / ".git/psync-terminal-close.log"
+        self.await_true(lambda: log.exists() and "Pushed session updates." in log.read_text())
+        self.assertIn("Writing fixture objects: 50%", log.read_text())
         self.assertIn('"flushed"', self.remote_content())
 
     def test_detached_worker_survives_wrapper_death(self):

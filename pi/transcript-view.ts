@@ -1,6 +1,6 @@
 import { SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, ScrollView, Text, VStack, isViewportTUI, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
+import { Container, ScrollView, Text, VStack, isViewportTUI, mixColors, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
 const empty: Component = { render: () => [], invalidate() {} };
@@ -91,7 +91,9 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
   const header: Component = {
     render(width) {
       if (!label) return [""];
-      return [truncateToWidth(`${theme.fg("accent", "You: ")}${theme.fg("text", label)}`, width)];
+      const line = truncateToWidth(` You: ${label}`, width, "…", true);
+      const bg = mixColors(theme.colors.userMessageBg, theme.colors.accent, 0.24);
+      return [theme.style(line, { fg: "userMessageText", bg })];
     },
     invalidate() {},
   };

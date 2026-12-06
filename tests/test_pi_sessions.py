@@ -38,6 +38,7 @@ class SyncTests(unittest.TestCase):
         remote = self.root / "remote.git"
         subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
         self.enterContext(patch.object(psync, "private_url", return_value=str(remote)))
+        self.enterContext(patch.object(psync, "show_progress"))
         self.a, self.b = (psync.Sync(self.root / name / "sessions") for name in ("a", "b"))
         with contextlib.redirect_stdout(io.StringIO()):
             for repo in (self.a, self.b):

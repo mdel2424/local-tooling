@@ -15,6 +15,8 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 
 import pi_session_archive as archive
 
@@ -56,6 +58,33 @@ def report_pull_result(updated):
     report("Pulled session updates." if updated else "No remote updates.")
 
 
+def show_progress(chunk):
+    # Keep Git's carriage returns so progress updates redraw the same terminal line.
+    sys.stderr.buffer.write(chunk)
+    sys.stderr.buffer.flush()
+
+
+def follow_progress(process, fd, show, *, timeout=None):
+    # Use an offset independent of the writer. A file never blocks a detached worker
+    # even if the terminal closes and nobody is left to display its progress.
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    offset = 0
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        if chunk := os.pread(fd, 64 * 1024, offset):
+            show(chunk)
+            offset += len(chunk)
+        elif process.poll() is not None:
+            # The writer may have finished between the first read and poll.
+            while chunk := os.pread(fd, 64 * 1024, offset):
+                show(chunk)
+                offset += len(chunk)
+            return process.returncode
+        else:
+            time.sleep(0.05)
+
+
 def session_id(path):
     folder, sep, file = path.partition("/")
     match = SESSION_NAME.fullmatch(file) if sep and folder.startswith("--") and folder.endswith("--") else None
@@ -76,18 +105,46 @@ def private_url(repo):
 
 
 class Sync:
-    def __init__(self, directory):
+    def __init__(self, directory, progress_fd=None):
         self.root = directory
         self.gitdir = directory / ".git"
+        self.progress_fd = progress_fd
 
     def git(self, *args, check=True, input=None):
-        network = args[0] == "fetch" or "push" in args[:3]
-        result = subprocess.run(["git", "-C", str(self.root), *args], stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=45 if network else None, input=input,
-                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        verb = 2 if args[0] == "-c" else 0
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        if args[verb] in {"fetch", "push"}:
+            command = ["git", "-C", str(self.root), *args[:verb + 1], "--verbose", "--progress", *args[verb + 1:]]
+            result = self.git_transfer(command, env)
+        else:
+            result = subprocess.run(["git", "-C", str(self.root), *args], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, input=input, env=env)
         if check and result.returncode:
             raise SyncError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
         return result
+
+    def git_transfer(self, command, env):
+        def show(chunk):
+            show_progress(chunk)
+            if self.progress_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.write(self.progress_fd, chunk)
+
+        with tempfile.TemporaryFile() as output, subprocess.Popen(
+            command, env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+        ) as proc:
+            try:
+                status = follow_progress(proc, output.fileno(), show, timeout=45)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            # Output was shown live; retain the tail for existing error handling.
+            error = b""
+            if status:
+                output.seek(0, os.SEEK_END)
+                output.seek(max(0, output.tell() - 16 * 1024))
+                error = b"\n".join(output.read().splitlines()[-8:])
+            return subprocess.CompletedProcess(command, status, b"", error)
 
     def text(self, *args):
         return os.fsdecode(self.git(*args).stdout).strip()
@@ -418,6 +475,10 @@ class Sync:
             print("psync: not set up; starting Pi locally (no sync).", file=sys.stderr)
             os.execv(binary, [binary, *args])
         self.verify_repo()
+        with tempfile.TemporaryFile() as progress:
+            return self.launch_with_worker(args, binary, prepared, progress.fileno())
+
+    def launch_with_worker(self, args, binary, prepared, progress_fd):
         with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as live:
             with self.lock("git"):
                 try:
@@ -436,8 +497,8 @@ class Sync:
                 log = os.open(self.exit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 try:
                     watcher = subprocess.Popen(
-                        [sys.executable, str(Path(__file__).resolve()), "_sync-on-exit", str(self.root)],
-                        stdin=reader, stdout=log, stderr=log, start_new_session=True,
+                        [sys.executable, str(Path(__file__).resolve()), "_sync-on-exit", str(self.root), str(progress_fd)],
+                        stdin=reader, stdout=log, stderr=log, start_new_session=True, pass_fds=(progress_fd,),
                     )
                 finally:
                     os.close(log)
@@ -468,7 +529,7 @@ class Sync:
             child = None
         if closing is None:
             report("Syncing sessions on exit...")
-            result = watcher.wait()
+            result = follow_progress(watcher, progress_fd, show_progress)
             if result in PUSH_MESSAGES:
                 report(PUSH_MESSAGES[result])
             else:
@@ -524,8 +585,12 @@ def main():
         commands.add_parser(name, help=help_text, add_help=False)
     name = Path(sys.argv[0]).name
     argv = ([name] if name in LAUNCH_COMMANDS else []) + sys.argv[1:]
-    if len(argv) == 2 and argv[0] == "_sync-on-exit":
-        return Sync(Path(argv[1])).sync_on_exit()
+    if len(argv) in (2, 3) and argv[0] == "_sync-on-exit":
+        progress_fd = int(argv[2]) if len(argv) == 3 else None
+        # Only the worker needs the progress file; never leak it to Git or hooks.
+        if progress_fd is not None:
+            os.set_inheritable(progress_fd, False)
+        return Sync(Path(argv[1]), progress_fd=progress_fd).sync_on_exit()
     if argv and argv[0] in LAUNCH_COMMANDS:
         args, pi_args = parser.parse_args(argv[:1]), argv[1:]
     else:
