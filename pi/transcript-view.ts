@@ -23,13 +23,14 @@ function toolDetail(args: unknown): string {
   return "";
 }
 
-type Prompt = { row: number; text: string };
+type Prompt = { row: number; text: string; component: Component };
+type PromptJump = { index: number; component: Component; top: number; height: number };
 type ChildLines = { children: readonly Component[]; parts: readonly (readonly string[])[]; lines: readonly string[] };
 
 function collectPrompts(component: Component, lines: readonly string[], row: number, prompts: Prompt[]) {
   if (component instanceof UserMessageComponent || component instanceof SkillInvocationMessageComponent) {
     const text = oneLine(lines.slice(0, 6).join(" "));
-    if (text) prompts.push({ row, text });
+    if (text) prompts.push({ row, text, component });
     return;
   }
   // Only walk plain containers whose cached line ranges match the rendered transcript.
@@ -43,20 +44,22 @@ function collectPrompts(component: Component, lines: readonly string[], row: num
   }
 }
 
-function promptAt(prompts: Prompt[], row: number): string {
+function promptIndexAt(prompts: Prompt[], row: number): number {
   let low = 0, high = prompts.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
     if (prompts[mid].row <= row) low = mid + 1;
     else high = mid;
   }
-  return prompts[low - 1]?.text ?? "";
+  return low - 1;
 }
 
 function pinPrompt(tui: TUI, theme: Theme): () => void {
   if (!isViewportTUI(tui)) return () => {};
-  // The fullscreen host exposes a layout setter but no getter for its mounted root.
-  const mounted = tui as typeof tui & { layoutRoot?: Component };
+  const mounted = tui as typeof tui & {
+    layoutRoot?: Component;
+    scrollToPrompt?: (direction: -1 | 1) => void;
+  };
   const root = mounted.layoutRoot;
   if (!(root instanceof VStack)) return () => {};
   const viewport = root.children.find((child) => child instanceof ScrollView && child.primary);
@@ -64,8 +67,10 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
   const document = viewport.children[0];
   const render = document.render;
   const update = viewport.updateLayout;
+  const nativeJump = mounted.scrollToPrompt;
   let lastLines: readonly string[] | undefined;
   let prompts: Prompt[] = [];
+  let clampedJump: PromptJump | undefined;
   let label = "";
   let headerVisible = false;
 
@@ -78,9 +83,33 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
     }
     return lines;
   };
+  const currentPrompt = () => {
+    const top = viewport.scrollTop;
+    const height = viewport.viewportHeight;
+    if (clampedJump && !viewport.isFollowingEnd && clampedJump.top === top && clampedJump.height === height) {
+      const prompt = prompts[clampedJump.index];
+      if (prompt?.component === clampedJump.component && prompt.row >= top && prompt.row < top + height) {
+        return clampedJump.index;
+      }
+    }
+    clampedJump = undefined;
+    return promptIndexAt(prompts, viewport.isFollowingEnd ? Infinity : top);
+  };
+  const jump = (direction: -1 | 1) => {
+    if (!prompts.length || mounted.layoutRoot !== layout) return nativeJump?.call(tui, direction);
+    const target = currentPrompt() + direction;
+    const prompt = prompts[target];
+    if (!prompt) return;
+    // Several short prompts can share the last scroll offset. Keep the chosen one pinned.
+    viewport.scrollTo(prompt.row, { disableFollow: target !== prompts.length - 1 });
+    clampedJump = !viewport.isFollowingEnd && viewport.scrollTop < prompt.row
+      ? { index: target, component: prompt.component, top: viewport.scrollTop, height: viewport.viewportHeight }
+      : undefined;
+    tui.requestRender();
+  };
   const sync = (...args: Parameters<ScrollView["updateLayout"]>) => {
     update.call(viewport, ...args);
-    const next = promptAt(prompts, viewport.isFollowingEnd ? Infinity : viewport.scrollTop);
+    const next = prompts[currentPrompt()]?.text ?? "";
     const visible = prompts.length > 0;
     if (next === label && visible === headerVisible) return;
     label = next;
@@ -103,8 +132,11 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
   ]);
   document.render = index;
   viewport.updateLayout = sync;
+  // Keep Pi's key routing intact so overlays and selectors retain their Page Up/Down keys.
+  if (typeof nativeJump === "function") mounted.scrollToPrompt = jump;
   tui.setLayoutRoot(layout);
   return () => {
+    if (mounted.scrollToPrompt === jump) mounted.scrollToPrompt = nativeJump;
     if (document.render === index) document.render = render;
     if (viewport.updateLayout === sync) viewport.updateLayout = update;
     if (mounted.layoutRoot === layout) tui.setLayoutRoot(root);
