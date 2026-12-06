@@ -30,6 +30,14 @@ Use `/quit` on the source machine before resuming the same session on the deskto
 - The picker shows **Name · Summary · Last message · Worked on**. The highlighted entry's full summary appears below. Unnamed sessions use the working folder's name. Summaries are stored in the session and refresh in the background; set `PI_NO_SESSION_SUMMARY=1` for excerpts only.
 - `/quit` syncs when the last wrapped Pi exits. For a Kitty tab or window close, the detached worker finishes after Pi exits. If sync fails, check `.git/psync-terminal-close.log` in the sessions directory, then retry `psync push` with Pi closed.
 
-See [optional usage reports](pi-workstation.md#optional-usage-reports) for charts and model breakdowns.
+## Usage dashboard
+
+Pi packages are installed per machine. If `pi list` on the desktop doesn't show the pinned usage package, run:
+
+```sh
+pi install npm:@tmustier/pi-usage-extension@0.10.2
+```
+
+Run `/reload` if Pi is already open, then use `/usage` for day/week charts and model, thinking-level, and token breakdowns. See [optional usage reports](pi-workstation.md#optional-usage-reports) for standalone Antigravity reporting.
 
 Verified the installer, session sync and extension tests, MCP bridge tests, and real Pi exits in Kitty using a throwaway Git remote. The summary and picker preview were also verified in Kitty with a local model fixture.
