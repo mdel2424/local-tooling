@@ -44,7 +44,7 @@ Start Pi or run `/reload`, then try `/btw <question>`.
 
 Install [Hex](https://github.com/anomalyco/hex/blob/dev/docs/linux.md) separately and put `hex` on `PATH`. Open Hex and choose **Parakeet Unified English** for local transcription. On GNOME Wayland, approve the shortcut and paste permissions when prompted, then enable **Terminal paste** for Pi. Review the transcript before pressing **Enter**.
 
-`apply-pi.py` links a Pi extension that shows **● Recording** and **Transcribing…** on the prompt's top border (in the footer if another extension supplies an editor). It reads local capture status only; Hex still handles the microphone and paste.
+`apply-pi.py` links a Pi extension that shows **● Recording** and **Transcribing…** on the left of the prompt's top border, beside Pi's working indicator (in the footer if another extension supplies an editor). It reads local capture status only; Hex still handles the microphone and paste.
 
 ## Optional usage reports
 

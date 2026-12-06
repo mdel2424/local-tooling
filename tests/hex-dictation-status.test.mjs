@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import extension from "../pi/hex-dictation-status.ts";
+import extension, { placeBadgeOnLeft } from "../pi/hex-dictation-status.ts";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const result = (state, recording = null) => ({ code: 0, stdout: JSON.stringify({ capture: { state, recording } }) });
@@ -20,6 +20,27 @@ function setup(exec, mode = "tui") {
   extension({ exec, on: (event, callback) => { events[event] = callback; } });
   return { statuses, start: () => events.session_start({}, context), stop: () => events.session_shutdown() };
 }
+
+test("puts the badge near the left edge or just after the working indicator without changing width", () => {
+  const label = "● Recording";
+  const color = (text) => `\x1b[90m${text}\x1b[39m`;
+  const strip = (text) => text.replace(/\x1b\[[\d;]*m/g, "");
+  const place = (border) => placeBadgeOnLeft(border, `\x1b[31m${label}\x1b[39m`, label.length, color);
+
+  const idle = place(color("─".repeat(50)));
+  assert.match(strip(idle), /^── ● Recording ─/u);
+  assert.equal(strip(idle).length, 50);
+
+  const working = color("── ") + "⠹ Working " + color("─".repeat(30));
+  const active = strip(place(working));
+  assert.match(active, /^── ⠹ Working ── ● Recording ─/u);
+  assert.equal(active.length, strip(working).length);
+
+  const scroll = color("── ⠹ ─── ↑ 3 more " + "─".repeat(21));
+  assert.equal(place(scroll), scroll);
+  const narrow = color("─".repeat(12));
+  assert.equal(place(narrow), narrow);
+});
 
 test("renders Hex recording and transcription once, and clears when status is unavailable", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

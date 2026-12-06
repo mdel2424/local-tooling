@@ -10,6 +10,15 @@ function captureState(stdout: string): CaptureState | undefined {
   if (capture?.state === "idle" || capture?.state === "transcribing") return capture.state;
 }
 
+export function placeBadgeOnLeft(border: string, label: string, columns: number, color: (text: string) => string): string {
+  const occupied = columns + 4;
+  const scroll = border.indexOf(" ↑ ");
+  const beforeScroll = scroll < 0 ? border : border.slice(0, scroll);
+  // The native working indicator starts with two rules. Use the first long run after it.
+  return beforeScroll.replace(new RegExp(`─{${occupied + 1},}`), (rules) =>
+    color("── ") + label + color(` ${"─".repeat(rules.length - occupied)}`)) + border.slice(beforeScroll.length);
+}
+
 export default function hexDictationStatus(pi: ExtensionAPI) {
   let stop: (() => void) | undefined;
 
@@ -65,10 +74,9 @@ export default function hexDictationStatus(pi: ExtensionAPI) {
         if (!ctx.ui.getEditorComponent()) {
           class DictationEditor extends CustomEditor {
             protected renderTopBorder(width: number, hiddenLineCount: number): string {
+              const border = super.renderTopBorder(width, hiddenLineCount);
               const label = badge();
-              const remaining = label ? width - visibleWidth(label) - 4 : width;
-              if (!label || remaining < 20) return super.renderTopBorder(width, hiddenLineCount);
-              return super.renderTopBorder(remaining, hiddenLineCount) + ` ${label} ` + this.borderColor("──");
+              return label ? placeBadgeOnLeft(border, label, visibleWidth(label), this.borderColor) : border;
             }
           }
           ctx.ui.setEditorComponent((tui, theme, keybindings) => {
