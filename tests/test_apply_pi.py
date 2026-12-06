@@ -73,6 +73,7 @@ class PiInstallTests(unittest.TestCase):
         self.assertIn("pageUp", keys["tui.altScreen.previousPrompt"])
         self.assertIn("pageDown", keys["tui.altScreen.nextPrompt"])
         self.assertTrue((self.agent / "extensions/transcript-view.ts").is_file())
+        self.assertTrue((self.agent / "extensions/hex-dictation-status.ts").is_symlink())
         self.assertEqual(set(json.loads(self.agy.read_text())["mcpServers"]), {"pi-partner", "unrelated"})
         self.assertNotIn("[installed]", self.invoke("--apply"))
         self.assertNotIn("[missing]", self.invoke("--check"))

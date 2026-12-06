@@ -130,7 +130,7 @@ class Installer:
         self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")
         self.link(ROOT / "skills/agy-partner", agent / "skills/agy-partner")
         self.link(ROOT / "skills/document-workflows", agent / "skills/document-workflows")
-        for extension in ("pi-workflow.ts", "quota-status.ts", "session-summary.ts", "transcript-view.ts"):
+        for extension in ("pi-workflow.ts", "quota-status.ts", "session-summary.ts", "transcript-view.ts", "hex-dictation-status.ts"):
             self.link(ROOT / "pi" / extension, agent / "extensions" / extension)
         self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
         self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")

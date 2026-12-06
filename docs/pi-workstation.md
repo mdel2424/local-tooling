@@ -75,6 +75,8 @@ pi install npm:@senad-d/micme@0.5.2
 
 Run `/reload`, then tap **Alt+M** to start and again to stop. Review the transcript before pressing **Enter**. MicMe transcribes locally; only the submitted prompt goes to Pi's configured model. If needed, use `/micme conf` to choose the microphone or change **Transcription → ASR model**. `base.en` is faster than `small.en`, but can miss more technical terms.
 
+If you use [Hex](https://github.com/anomalyco/hex) with `hex` on `PATH`, `apply-pi.py` links a Pi extension that shows **● Recording** and **Transcribing…** in the footer. It reads local capture status only; Hex still handles the microphone and paste.
+
 ## Optional usage reports
 
 - **Pi, including ChatGPT models used through Pi:** install [`@tmustier/pi-usage-extension`](https://www.npmjs.com/package/@tmustier/pi-usage-extension) with `pi install npm:@tmustier/pi-usage-extension@0.10.2`. Start Pi or run `/reload`, then open `/usage`. Switch between Today and This Week for charts; group by provider, model, or thinking level. The table shows input, output, and cache tokens.
