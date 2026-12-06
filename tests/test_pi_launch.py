@@ -1,4 +1,6 @@
 import contextlib
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -105,6 +107,7 @@ finish()
         self.fail(log.read_text() if log.exists() else "timed out waiting for Pi or its sync worker")
 
     def run_terminal(self, name, *args, event=None):
+        self.terminal_output = ""
         pid, master = pty.fork()
         if not pid:
             os.chdir(self.root)
@@ -121,6 +124,15 @@ finish()
                 os.kill(pid, signal.SIGKILL)
                 (self.root / "release").touch()
             _, status = self.await_true(lambda: (r := os.waitpid(pid, os.WNOHANG))[0] and r)
+            if event is None:
+                output = bytearray()
+                try:
+                    while chunk := os.read(master, 4096):
+                        output.extend(chunk)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:  # Linux PTYs signal EOF with EIO.
+                        raise
+                self.terminal_output = output.decode()
             return os.waitstatus_to_exitcode(status)
         finally:
             if master is not None:
@@ -134,8 +146,20 @@ finish()
         self.assertEqual(self.run_terminal("pi"), 0)
         self.assertEqual(json.loads((self.root / "argv").read_text()), [str(self.root)])
         self.assertIn('"flushed"', self.remote_content())
+        for message in ("Pulling sessions", "No remote updates", "Syncing sessions on exit", "Pushed session updates"):
+            self.assertIn(f"psync: {message}", self.terminal_output)
+        self.assertEqual(self.run_terminal("pi"), 0)
+        self.assertIn("psync: Nothing to push.", self.terminal_output)
 
-    def test_continue_pulls_first_and_pushes_after_terminal_hangup(self):
+    def test_pi_reports_sync_deferred_to_another_session(self):
+        with (self.repo / ".git/psync-active.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assertEqual(self.run_terminal("pi"), 0)
+            self.assertIn("skipping pull", self.terminal_output)
+            self.assertIn("leaving sync to it", self.terminal_output)
+            self.assertFalse(self.remote_content())
+
+    def seed_remote(self):
         clone = self.root / "other"
         self.git_run("clone", str(self.remote), str(clone))
         seed = clone / self.path
@@ -143,9 +167,33 @@ finish()
         seed.write_text(json.dumps(dict(type="session", version=3, id="exit-test", cwd=str(self.root))) + "\n")
         for args in (("add", "."), ("commit", "-m", "seed"), ("push", "origin", "main")):
             self.git_run("-C", str(clone), *args)
+
+    def test_manual_pull_and_push_report_updates_and_noops(self):
+        self.seed_remote()
+        output = self.run_cli("psync", "pull").stderr
+        self.assertIn("psync: Pulling sessions...", output)
+        self.assertIn("psync: Pulled session updates.", output)
+        self.assertIn("psync: No remote updates.", self.run_cli("psync", "pull").stderr)
+        with (self.repo / self.path).open("a") as stream:
+            stream.write('"flushed"\n')
+        output = self.run_cli("psync", "push").stderr
+        self.assertIn("psync: Pushing sessions...", output)
+        self.assertIn("psync: Pushed session updates.", output)
+        self.assertIn('"flushed"', self.remote_content())
+        self.assertIn("psync: Nothing to push.", self.run_cli("psync", "push").stderr)
+
+    def test_manual_push_reports_pull_when_only_remote_has_updates(self):
+        self.seed_remote()
+        self.assertIn("psync: Nothing to push; pulled session updates instead.", self.run_cli("psync", "push").stderr)
+        self.assertTrue((self.repo / self.path).is_file())
+
+    def test_continue_pulls_first_and_pushes_after_terminal_hangup(self):
+        self.seed_remote()
         self.run_terminal("pi", "-c", event="hangup")
         self.assertEqual(json.loads((self.root / "argv").read_text()), [str(self.root), "-c"])
-        self.await_true(lambda: '"flushed"' in self.remote_content())
+        log = self.repo / ".git/psync-terminal-close.log"
+        self.await_true(lambda: log.exists() and "Pushed session updates." in log.read_text())
+        self.assertIn('"flushed"', self.remote_content())
 
     def test_detached_worker_survives_wrapper_death(self):
         self.assertEqual(self.run_terminal("psync", "pi", event="kill-wrapper"), -signal.SIGKILL)
@@ -159,12 +207,15 @@ finish()
         self.assertEqual(self.run_terminal("presume", "--cwd-only"), 0)
         self.assertEqual(json.loads((self.root / "argv").read_text()),
                          [str(self.root), "--session", str(selected)])
+        self.assertIn("psync: No remote updates.", self.terminal_output)
+        self.assertIn("psync: Pushed session updates.", self.terminal_output)
         self.assertIn('"flushed"', self.remote_content())
 
     def test_failed_exit_push_is_logged_and_recoverable(self):
         marker = self.root / "offline"
         marker.touch()
         self.assertEqual(self.run_terminal("pi"), 0)
+        self.assertIn("psync: automatic sync failed", self.terminal_output)
         self.assertFalse(self.remote_content())
         self.assertIn('"flushed"', self.git_run("-C", str(self.repo), "show", f"HEAD:{self.path}").stdout)
         log = self.repo / ".git/psync-terminal-close.log"

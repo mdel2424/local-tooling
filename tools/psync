@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+from enum import IntEnum
 import fcntl
 import json
 import os
@@ -28,6 +29,31 @@ SESSION_NAME = re.compile(
 
 class SyncError(Exception):
     pass
+
+
+class PushResult(IntEnum):
+    # Also the detached worker's exit status. Its log is shared across launches.
+    PUSHED = 0
+    FAILED = 1
+    CURRENT = 2
+    PULLED = 3
+    DEFERRED = 4
+
+
+PUSH_MESSAGES = {
+    PushResult.PUSHED: "Pushed session updates.",
+    PushResult.CURRENT: "Nothing to push.",
+    PushResult.PULLED: "Nothing to push; pulled session updates instead.",
+    PushResult.DEFERRED: "Another wrapped session is open; leaving sync to it.",
+}
+
+
+def report(message):
+    print(f"psync: {message}", file=sys.stderr, flush=True)
+
+
+def report_pull_result(updated):
+    report("Pulled session updates." if updated else "No remote updates.")
 
 
 def session_id(path):
@@ -187,13 +213,13 @@ class Sync:
         self.require_clean_index()
         remote = self.fetch()
         self.archive_when_possible(remote)
-        self.apply_pull(remote, stash=stash)
+        return self.apply_pull(remote, stash=stash)
 
     def apply_pull(self, remote, *, stash=False):
         self.require_clean_index()
         head = self.rev("HEAD")
         if not remote or remote == head:
-            return
+            return False
         if head:
             if self.git("merge-base", "--is-ancestor", head, remote, check=False).returncode:
                 raise SyncError("Local main has commits not in origin/main; run `psync push` or resolve the divergence.")
@@ -207,6 +233,11 @@ class Sync:
                 raise SyncError("Local tracked changes are pending; use `psync push` or `psync pull --stash`.")
         self.git("merge", "--ff-only", "--no-autostash", remote)
         self.git("branch", "--set-upstream-to=origin/main", "main")
+        return True
+
+    def pull_with_status(self, *, stash=False):
+        report("Pulling sessions...")
+        report_pull_result(self.pull(stash=stash))
 
     @staticmethod
     def valid_header(line, path):
@@ -270,14 +301,15 @@ class Sync:
                 if remote:
                     self.git("merge", "--ff-only", "--no-autostash", remote)
                     self.git("branch", "--set-upstream-to=origin/main", "main")
-                return
+                    return PushResult.PULLED
+                return PushResult.CURRENT
             self.verify_outgoing(remote)
             if remote and remote != head:
                 base = self.git("merge-base", head, remote, check=False).stdout.decode().strip()
                 if not base:
                     raise SyncError("Local and remote histories are unrelated. Preserve both and join them manually.")
                 if base == head:
-                    return self.pull()
+                    return PushResult.PULLED if self.pull() else PushResult.CURRENT
                 if base != remote:
                     def ids(old, new):
                         return {session_id(p) for p in self.paths("diff", "--name-only", "--no-renames", "-z", old, new)} - {None}
@@ -290,17 +322,19 @@ class Sync:
                         if any((self.gitdir / name).exists() for name in ("rebase-merge", "rebase-apply")):
                             self.git("rebase", "--abort")
                         raise
+                    head = self.rev("HEAD")
             self.git("-c", "push.followTags=false", "push", "-u", "origin", "refs/heads/main:refs/heads/main")
             if not remote:  # main now exists, so we can publish archive flags too.
                 self.archive_when_possible(head, upload=True)
+            return PushResult.CURRENT if head == remote else PushResult.PUSHED
         except (SyncError, subprocess.TimeoutExpired, OSError) as exc:
             raise SyncError(f"{exc}\nLocal sessions are intact; retry `psync push` after resolving this.") from exc
 
     def pull_when_possible(self):
         try:
-            self.pull()
+            self.pull_with_status()
         except (SyncError, OSError, subprocess.TimeoutExpired) as exc:
-            print(f"psync: using local sessions: {exc}", file=sys.stderr)
+            report(f"using local sessions: {exc}")
 
     def pick_resume(self, args):
         """Return Pi argv and whether the pre-picker pull has already been considered."""
@@ -326,14 +360,15 @@ class Sync:
             self.verify_repo()
             with self.lock("git"):
                 try:
+                    report("Pulling sessions...")
                     remote = self.fetch()
                     self.archive_when_possible(remote, upload=True)
                     with self.lock("active", nonblocking=True):
-                        self.apply_pull(remote)
+                        report_pull_result(self.apply_pull(remote))
                 except BlockingIOError:
-                    pass
+                    report("Another wrapped session is open; skipping pull.")
                 except (SyncError, OSError, subprocess.TimeoutExpired) as exc:
-                    print(f"psync: using local sessions: {exc}", file=sys.stderr)
+                    report(f"using local sessions: {exc}")
         # Keep the picker independent of transcript writers and sync any flag changes when it closes.
         result = subprocess.run([sys.executable, str(picker), str(self.root), *picker_flags], stdout=subprocess.PIPE)
         if result.returncode in (archive.ARCHIVED_CANCEL, archive.ARCHIVED_OPEN) and self.gitdir.exists():
@@ -364,15 +399,14 @@ class Sync:
             with self.lock("git"):
                 with self.lock("active", nonblocking=True):
                     self.verify_repo()
-                    self.push()
-            print("psync: Sync finished.")
-            return 0
+                    result = self.push()
         except BlockingIOError:
-            print("psync: Another wrapped session is open; leaving sync to it.")
-            return 0
+            result = PushResult.DEFERRED
         except (SyncError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
-            print(f"psync: {exc}\nRetry `psync push` when Pi is closed.")
-            return 1
+            report(f"{exc}\nRetry `psync push` when Pi is closed.")
+            return PushResult.FAILED
+        report(PUSH_MESSAGES[result])
+        return result
 
     def launch(self, args, binary, *, picker=False):
         prepared = False
@@ -392,6 +426,8 @@ class Sync:
                         self.pull_when_possible()
                     fcntl.flock(fd, fcntl.LOCK_SH)
                 except BlockingIOError:
+                    if not prepared:
+                        report("Another wrapped session is open; skipping pull.")
                     fd = live.enter_context(self.lock("active", shared=True))
             # Start the watcher before Pi. It has no controlling terminal, and inherits neither lock.
             reader, writer = os.pipe()
@@ -430,8 +466,13 @@ class Sync:
                     close(close_signal, None)
                 status = child.wait()
             child = None
-        if closing is None and watcher.wait():
-            print(f"psync: automatic sync failed; see {self.exit_log} or retry `psync push`.", file=sys.stderr)
+        if closing is None:
+            report("Syncing sessions on exit...")
+            result = watcher.wait()
+            if result in PUSH_MESSAGES:
+                report(PUSH_MESSAGES[result])
+            else:
+                report(f"automatic sync failed; see {self.exit_log} or retry `psync push`.")
         return status if status >= 0 else 128 - status
 
 
@@ -513,7 +554,11 @@ def main():
                     print(sync.text("status", "--short", "--branch"))
                 else:
                     with sync.lock("active", nonblocking=True):
-                        sync.pull(stash=args.stash) if args.action == "pull" else sync.push(args.message)
+                        if args.action == "pull":
+                            sync.pull_with_status(stash=args.stash)
+                        else:
+                            report("Pushing sessions...")
+                            report(PUSH_MESSAGES[sync.push(args.message)])
         return 0
     except BlockingIOError:
         print("psync: a wrapped Pi session is still running.", file=sys.stderr)
