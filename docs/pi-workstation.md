@@ -14,7 +14,7 @@ pi mcp list
 
 Put `~/.local/bin` first on `PATH` and open a new shell (or run `hash -r` after correcting `PATH` in Bash). `command -v pi` should report `~/.local/bin/pi`. The launcher leaves Pi's managed executable alone and supports alternate installs via `PSYNC_PI_BIN=/path/to/pi`. If an update replaces the installed symlink, rerun the installer.
 
-The installer fills missing settings, links shared skills, and adds Readline bindings. It keeps personal Pi instructions and settings intact and backs up JSON before editing. Install external skills such as `design-taste-frontend` separately. Keep the default model or change it with `/model`.
+The installer fills missing settings, links shared skills, and adds Readline bindings. It adds a Bash/Zsh hook so `/quit` after `presume` leaves the shell in the resumed workspace. Open a new shell or run `source ~/.config/agent-sync/presume.sh` to load the hook in an existing one. It keeps personal Pi instructions and settings intact and backs up JSON before editing. Install external skills such as `design-taste-frontend` separately. Keep the default model or change it with `/model`.
 
 | Command | What it does |
 |---|---|

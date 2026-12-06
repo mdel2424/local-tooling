@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,8 @@ class PiInstallTests(unittest.TestCase):
         note.write_text("Private local instructions")
         inputrc = self.home / ".inputrc"
         inputrc.write_text("set bell-style none")
+        for name in (".bashrc", ".zshrc"):
+            (self.home / name).write_text("# existing shell config")
 
         self.assertIn("[plan]", self.invoke("--dry-run"))
         self.assertEqual((self.bin / "pi").resolve(), managed)
@@ -56,6 +60,11 @@ class PiInstallTests(unittest.TestCase):
         self.assertEqual(managed.read_text(), "managed launcher")
         self.assertEqual(note.read_text(), "Private local instructions")
         self.assertTrue(inputrc.read_text().startswith("set bell-style none\n"))
+        self.assertEqual((self.home / ".config/agent-sync/presume.sh").resolve(), ROOT / "configs/presume.sh")
+        for name in (".bashrc", ".zshrc"):
+            rc = (self.home / name).read_text()
+            self.assertTrue(rc.startswith("# existing shell config\n"))
+            self.assertIn('. "$HOME/.config/agent-sync/presume.sh"', rc)
         self.assertEqual(json.loads(cfg.read_text()), {
             **defaults, "defaultThinkingLevel": "high", "hideThinkingBlock": True,
             "terminal": {"trueColor": False, "showTerminalProgress": False},
@@ -68,6 +77,30 @@ class PiInstallTests(unittest.TestCase):
         self.assertNotIn("[installed]", self.invoke("--apply"))
         self.assertNotIn("[missing]", self.invoke("--check"))
         self.assertEqual(len(list(self.agent.glob("settings.json.before-pi-*.bak"))), 1)
+
+    def test_presume_changes_parent_cwd_only_on_successful_resume(self):
+        start = self.home / "start"
+        start.mkdir()
+        target = self.home / "work with spaces\nand a newline"
+        target.mkdir()
+        fake = self.bin / "presume"
+        fake.write_text(f'''#!{sys.executable}
+import os, sys
+from pathlib import Path
+if sys.argv[1] != 'cancel':
+    Path(os.environ['PSYNC_PRESUME_CWD_FILE']).write_bytes(os.fsencode(os.environ['TARGET']) + b'\\0')
+print('original stdout', end='')
+sys.exit(42 if sys.argv[1] == 'fail' else 0)
+''')
+        fake.chmod(0o700)
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "PRESUME_HOOK": str(ROOT / "configs/presume.sh"),
+               "TARGET": str(target), "TMPDIR": str(self.home)}
+        for shell in filter(None, (shutil.which("bash"), shutil.which("zsh"))):
+            for mode, cwd, code in [("open", target, 0), ("cancel", start, 0), ("fail", start, 42)]:
+                result = subprocess.run([shell, "-c", '. "$PRESUME_HOOK"; presume "$1"; rc=$?; printf "\\0%s\\0%s" "$PWD" "$rc"',
+                                         "test", mode], cwd=start, env=env, capture_output=True, check=True, timeout=8)
+                self.assertEqual(result.stdout.split(b"\0"), [b"original stdout", os.fsencode(cwd), str(code).encode()])
+                self.assertFalse(list(self.home.glob("presume.*")))
 
     def test_keeps_unrelated_executable(self):
         pi = self.bin / "pi"

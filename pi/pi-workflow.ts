@@ -1,11 +1,21 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const readOnly = new Set(["read", "grep", "find", "ls"]);
 const agyConsult = "mcp__agy_partner__consult_agy";
 const agyGuidance = `When available, use ${agyConsult} by default if a second opinion could materially improve a nontrivial task: collaborate on a stuck diagnosis or a choice between approaches, or challenge a risky design, migration, or proposed fix. One short non-sensitive question; verify the answer yourself. Skip routine tasks and honor requests to work solo. For file-backed reviews or edits, use the agy-partner skill and approval flow.`;
 
+const presumeCwdKey = Symbol.for("local-tooling.presume-cwd-file");
+
 export default function (pi: ExtensionAPI) {
+  // Keep the handoff across /resume and /reload, but don't pass it to nested agent processes.
+  const runtime = globalThis as typeof globalThis & { [presumeCwdKey]?: string };
+  if (process.env.PSYNC_PRESUME_CWD_FILE) {
+    runtime[presumeCwdKey] = process.env.PSYNC_PRESUME_CWD_FILE;
+    delete process.env.PSYNC_PRESUME_CWD_FILE;
+  }
   let inhibitor: ChildProcess | undefined;
   let warned = false;
   const release = () => {
@@ -61,5 +71,14 @@ export default function (pi: ExtensionAPI) {
     child.stdin?.on("error", failed);
   });
   pi.on("agent_settled", release);
-  pi.on("session_shutdown", release);
+  pi.on("session_shutdown", ({ reason }, ctx) => {
+    release();
+    const path = runtime[presumeCwdKey];
+    if (!path || reason !== "quit" || ctx.mode !== "tui") return;
+    delete runtime[presumeCwdKey];
+    if (!isAbsolute(path) || !isAbsolute(ctx.cwd)) return;
+    try {
+      writeFileSync(path, `${ctx.cwd}\0`, { flag: "wx", mode: 0o600 });
+    } catch { /* Missing or already used handoff; don't interfere with Pi's exit. */ }
+  });
 }

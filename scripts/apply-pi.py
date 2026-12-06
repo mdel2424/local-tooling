@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+PRESUME_SOURCE = 'if [ -r "$HOME/.config/agent-sync/presume.sh" ]; then . "$HOME/.config/agent-sync/presume.sh"; fi'
 
 
 class Installer:
@@ -91,12 +92,11 @@ class Installer:
 
         self.add(path, write)
 
-    def merge_inputrc(self, path):
+    def append_lines(self, path, wanted, *, symlink_reason):
         if path.is_symlink():
-            self.report("kept", path, "custom Readline config symlink")
+            self.report("kept", path, symlink_reason)
             return
         text = path.read_text() if path.exists() else ""
-        wanted = (ROOT / "configs/inputrc").read_text().splitlines()
         missing = [line for line in wanted if line and line not in text.splitlines()]
         if not missing:
             self.report("ok", path)
@@ -114,7 +114,8 @@ class Installer:
         self.link(ROOT / "bin/agy-statusline.py", local_bin / "agy-statusline.py")
         if desktop or Path("/usr/bin/chatgpt").is_file():
             self.link(ROOT / "bin/chatgpt-desktop-launcher", local_bin / "chatgpt-desktop-launcher")
-        self.merge_inputrc(home / ".inputrc")
+        self.append_lines(home / ".inputrc", (ROOT / "configs/inputrc").read_text().splitlines(),
+                          symlink_reason="custom Readline config symlink")
         self.json_defaults(home / ".gemini/antigravity-cli/settings.json",
                            json.loads((ROOT / "configs/agy-settings.snippet.json").read_text()))
         self.json_defaults(agent / "settings.json", {
@@ -134,6 +135,12 @@ class Installer:
         self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
         self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")
         self.link(ROOT / "tools/psync", local_bin / "presume")
+        self.link(ROOT / "configs/presume.sh", home / ".config/agent-sync/presume.sh")
+        shells = [home / ".bashrc"]
+        if (home / ".zshrc").exists() or Path(os.environ.get("SHELL", "")).name == "zsh":
+            shells.append(home / ".zshrc")
+        for rc in shells:
+            self.append_lines(rc, [PRESUME_SOURCE], symlink_reason="source ~/.config/agent-sync/presume.sh manually")
         self.link(ROOT / "tools/psync", local_bin / "psync", replace=home / ".agent-context/tools/psync")
         self.link(ROOT / "skills/pi-sync-setup", agent / "skills/pi-sync-setup",
                   replace=home / ".agent-context/skills/pi-sync-setup")

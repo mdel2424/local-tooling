@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import extension from "../pi/pi-workflow.ts";
 
@@ -14,6 +17,25 @@ function workflow({ supervised = false, annotations = { readOnlyHint: true, dest
   });
   return events;
 }
+
+test("the presume handoff follows the active workspace through reloads and switches", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-cwd-test-"));
+  const path = join(dir, "cwd");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const previous = process.env.PSYNC_PRESUME_CWD_FILE;
+  t.after(() => {
+    if (previous !== undefined) process.env.PSYNC_PRESUME_CWD_FILE = previous;
+    delete globalThis[Symbol.for("local-tooling.presume-cwd-file")];
+  });
+  process.env.PSYNC_PRESUME_CWD_FILE = path;
+  const first = workflow();
+  assert.equal(process.env.PSYNC_PRESUME_CWD_FILE, undefined);
+  first.session_shutdown({ reason: "resume" }, { mode: "tui", cwd: "/original workspace" });
+  await assert.rejects(readFile(path), { code: "ENOENT" });
+  const reloaded = workflow();
+  reloaded.session_shutdown({ reason: "quit" }, { mode: "tui", cwd: "/final workspace" });
+  assert.equal(await readFile(path, "utf8"), "/final workspace\0");
+});
 
 test("Pi is told to consult AGY selectively by default", () => {
   const { before_agent_start } = workflow();
