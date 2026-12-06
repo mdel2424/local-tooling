@@ -174,7 +174,7 @@ class PickerTests(unittest.TestCase):
             path.write_text('{"type":"session","id":"archivable","cwd":"/project"}\n')
             original = path.read_bytes()
             sessions = picker.list_sessions(root)
-            accept = subprocess.CompletedProcess([], 0, b"\0alt-a\0" + b"0\tfixture\0")
+            accept = subprocess.CompletedProcess([], 0, b"\0ctrl-x\0" + b"0\tfixture\0")
             with patch.object(picker, "choose", return_value=accept) as choose, \
                     patch.object(picker.sys.stdout.buffer, "write") as stdout, contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(picker.select_session(root, sessions), picker.CANCELLED)

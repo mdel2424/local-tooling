@@ -118,13 +118,18 @@ class Installer:
         self.json_defaults(home / ".gemini/antigravity-cli/settings.json",
                            json.loads((ROOT / "configs/agy-settings.snippet.json").read_text()))
         self.json_defaults(agent / "settings.json", {
-            "defaultThinkingLevel": "high", "terminal": {"showTerminalProgress": False},
+            "defaultThinkingLevel": "high", "hideThinkingBlock": True, "terminal": {"showTerminalProgress": False},
         })
-        self.json_defaults(agent / "keybindings.json", {"tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"]})
+        self.json_defaults(agent / "keybindings.json", {
+            "tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"],
+            "tui.altScreen.pageUp": ["alt+pageUp"], "tui.altScreen.pageDown": ["alt+pageDown"],
+            "tui.altScreen.previousPrompt": ["pageUp", "ctrl+shift+up"],
+            "tui.altScreen.nextPrompt": ["pageDown", "ctrl+shift+down"],
+        })
         self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")
         self.link(ROOT / "skills/agy-partner", agent / "skills/agy-partner")
         self.link(ROOT / "skills/document-workflows", agent / "skills/document-workflows")
-        for extension in ("pi-workflow.ts", "quota-status.ts", "session-summary.ts"):
+        for extension in ("pi-workflow.ts", "quota-status.ts", "session-summary.ts", "transcript-view.ts"):
             self.link(ROOT / "pi" / extension, agent / "extensions" / extension)
         self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
         self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")

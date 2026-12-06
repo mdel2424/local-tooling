@@ -231,7 +231,7 @@ def picker_rows(sessions, now, widths):
         yield f"{index}\t{row}\t{summary}\0".encode("utf-8")
 
 
-def choose(sessions, *, archived, query):
+def choose(sessions, *, archived, query, notice):
     try:
         columns = os.get_terminal_size(sys.stderr.fileno()).columns or 80
     except OSError:
@@ -247,18 +247,18 @@ def choose(sessions, *, archived, query):
          "--layout=reverse", "--no-hscroll", "--margin=0,1", "--info=inline", "--ellipsis=…", "--pointer=▸",
          # fzf single-quotes placeholders; printf uses a fixed format string.
          "--preview=printf '%s\\n' {3}", "--preview-window=down:3:wrap", "--preview-label= Summary ",
-         "--expect=alt-a", "--print-query", f"--query={query}", f"--prompt={prompt} › ",
-         f"--header=Enter open  ·  Alt+A {action}  ·  Esc cancel\n{labels}"],
+         "--expect=ctrl-x,alt-a", "--print-query", f"--query={query}", f"--prompt={prompt} › ",
+         f"--header={notice}Enter open  ·  Ctrl+X {action}  ·  Esc cancel\n{labels}"],
         input=b"".join(picker_rows(sessions, time.time(), widths)), stdout=subprocess.PIPE, env=env,
     )
 
 
 def select_session(root, all_sessions, *, archived=False):
     hidden = archive_state(root)
-    query = ""
+    query = notice = ""
     while sessions := [item for item in all_sessions if (item.path.name in hidden) == archived]:
         try:
-            result = choose(sessions, archived=archived, query=query)
+            result = choose(sessions, archived=archived, query=query, notice=notice)
         except (OSError, subprocess.SubprocessError):
             return UNAVAILABLE
         if result.returncode in (1, 130, -2):
@@ -269,7 +269,7 @@ def select_session(root, all_sessions, *, archived=False):
         if len(fields) < 3:
             return UNAVAILABLE
         search, key, row = fields[:3]
-        if key not in (b"", b"alt-a"):
+        if key not in (b"", b"ctrl-x", b"alt-a"):
             return UNAVAILABLE
         match = re.match(rb"(0|[1-9][0-9]{0,9})\t", row)
         if not match or (index := int(match[1])) >= len(sessions):
@@ -279,10 +279,11 @@ def select_session(root, all_sessions, *, archived=False):
             sys.stdout.buffer.write(os.fsencode(selected.path))
             return 0
         hidden = archive_state(root, change=(selected.path.name, not archived))
+        notice = "Restored. " if archived else "Archived. "
         query = os.fsdecode(search)
     kind = "archived" if archived else "visible"
     hint = " Use `presume --archived` to restore hidden sessions." if not archived and hidden else ""
-    print(f"psync: no {kind} Pi sessions found.{hint}", file=sys.stderr)
+    print(f"psync: {notice}No {kind} Pi sessions found.{hint}", file=sys.stderr)
     return CANCELLED
 
 

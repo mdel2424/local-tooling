@@ -57,8 +57,13 @@ class PiInstallTests(unittest.TestCase):
         self.assertEqual(note.read_text(), "Private local instructions")
         self.assertTrue(inputrc.read_text().startswith("set bell-style none\n"))
         self.assertEqual(json.loads(cfg.read_text()), {
-            **defaults, "defaultThinkingLevel": "high", "terminal": {"trueColor": False, "showTerminalProgress": False},
+            **defaults, "defaultThinkingLevel": "high", "hideThinkingBlock": True,
+            "terminal": {"trueColor": False, "showTerminalProgress": False},
         })
+        keys = json.loads((self.agent / "keybindings.json").read_text())
+        self.assertIn("pageUp", keys["tui.altScreen.previousPrompt"])
+        self.assertIn("pageDown", keys["tui.altScreen.nextPrompt"])
+        self.assertTrue((self.agent / "extensions/transcript-view.ts").is_file())
         self.assertEqual(set(json.loads(self.agy.read_text())["mcpServers"]), {"pi-partner", "unrelated"})
         self.assertNotIn("[installed]", self.invoke("--apply"))
         self.assertNotIn("[missing]", self.invoke("--check"))
