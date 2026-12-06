@@ -1,0 +1,10 @@
+{
+  "MICME_TRANSCRIPTION_MODE": "clip",
+  "MICME_LANGUAGE": "en",
+  "MICME_TRANSCRIBE_BACKEND": "whisper.cpp",
+  "MICME_WHISPER_CPP_MODEL": "~/.cache/whisper.cpp/ggml-base.en.bin",
+  "MICME_PULSE_SOURCE": "default",
+  "MICME_AUTO_DOWNLOAD_MODEL": "0",
+  "MICME_AUTO_SUBMIT": "0",
+  "MICME_KEEP_AUDIO": "0"
+}

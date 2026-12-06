@@ -30,6 +30,10 @@ Use `/quit` on the source machine before resuming the same session on the deskto
 - The picker shows **Name · Summary · Last message · Worked on**. The highlighted entry's full summary appears below. Unnamed sessions use the working folder's name. Summaries are stored in the session and refresh in the background; set `PI_NO_SESSION_SUMMARY=1` for excerpts only.
 - `/quit` syncs when the last wrapped Pi exits. For a Kitty tab or window close, the detached worker finishes after Pi exits. If sync fails, check `.git/psync-terminal-close.log` in the sessions directory, then retry `psync push` with Pi closed.
 
+## Offline dictation
+
+Follow the [MicMe setup](pi-workstation.md#offline-dictation) on the desktop. Install the pinned package and the faster `base.en` model locally; `psync` doesn't carry packages, models, or settings. Run `/reload`, then tap **Alt+M** to start and again to stop. Review the transcript before sending.
+
 ## Usage dashboard
 
 Pi packages are installed per machine. If `pi list` on the desktop doesn't show the pinned usage package, run:
