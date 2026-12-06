@@ -32,7 +32,20 @@ Use `/quit` on the source machine before resuming the same session on the deskto
 
 ## Offline dictation
 
-Follow the [Hex setup](pi-workstation.md#offline-dictation) on the desktop. Install Hex and its model locally; `psync` doesn't carry apps, models, or settings. Run `/reload` in Pi to load the dictation indicator.
+Follow the [Hex setup](pi-workstation.md#offline-dictation) on the desktop. Install Hex and Parakeet Unified English locally; `psync` doesn't carry apps, models, or settings.
+
+To match the laptop, privately copy `~/.local/share/hex-handoff/` from the laptop to the same path on the desktop. Do not commit it or copy Hex's full data directory. The export contains selected preferences, the saved rewrite prompt, and vocabulary—not history or permissions. On the desktop:
+
+```sh
+hex model install parakeet_unified_en
+hex start
+hex settings apply ~/.local/share/hex-handoff/settings.json
+hex labs on vocabulary-files
+```
+
+In Hex, open **Vocabulary → Import** and select `vocabulary.csv` from that folder. Confirm the GNOME permissions on the desktop when prompted. Test **Alt+M** twice in Pi: the left-side badge should show while recording, and the transcript should paste without submitting. Launch at login is off on the laptop; optionally run `hex launch-at-login on` on the desktop.
+
+For the same blinking caret, set `cursor_shape beam`, `cursor_blink_interval 0.5`, and `cursor_stop_blinking_after 0` in Kitty's `~/.config/kitty/kitty.conf`, then reload Kitty's config. Restart Pi after applying the installer settings.
 
 ## Usage dashboard
 
