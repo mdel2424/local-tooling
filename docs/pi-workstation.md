@@ -42,40 +42,9 @@ Start Pi or run `/reload`, then try `/btw <question>`.
 
 ## Offline dictation
 
-MicMe is optional and installed per machine, not by `apply-pi.py`. On Ubuntu, install FFmpeg and [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) if they are missing:
+Install [Hex](https://github.com/anomalyco/hex/blob/dev/docs/linux.md) separately and put `hex` on `PATH`. Open Hex and choose **Parakeet Unified English** for local transcription. On GNOME Wayland, approve the shortcut and paste permissions when prompted, then enable **Terminal paste** for Pi. Review the transcript before pressing **Enter**.
 
-```sh
-sudo apt install ffmpeg whisper.cpp
-```
-
-If your distro doesn't package `whisper.cpp`, [build it from source](https://github.com/ggml-org/whisper.cpp#quick-start) and put `whisper-cli` on `PATH`. On Linux, MicMe uses FFmpeg's PulseAudio input, which also works with PipeWire's PulseAudio compatibility service.
-
-Check `pi list` and install the pinned package if missing. From the `local-tooling` checkout, download and verify the English `base.en` model and copy the starter config only if you don't already have one:
-
-```sh
-pi install npm:@senad-d/micme@0.5.2
-(
-  set -eu
-  model_dir="$HOME/.cache/whisper.cpp"
-  mkdir -p "$model_dir" "$HOME/.pi/agent"
-  if [ ! -f "$model_dir/ggml-base.en.bin" ]; then
-    tmp=$(mktemp "$model_dir/.ggml-base.en.bin.XXXXXXXX")
-    trap 'rm -f "$tmp"' EXIT
-    curl -fsSL --retry 2 -o "$tmp" \
-      'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin?download=true'
-    printf '%s  %s\n' a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002 "$tmp" | sha256sum -c -
-    mv "$tmp" "$model_dir/ggml-base.en.bin"
-  fi
-  config="$HOME/.pi/agent/micme.json"
-  if [ ! -e "$config" ] && [ ! -L "$config" ]; then
-    install -m 600 configs/micme.example.json "$config"
-  fi
-)
-```
-
-Run `/reload`, then tap **Alt+M** to start and again to stop. Review the transcript before pressing **Enter**. MicMe transcribes locally; only the submitted prompt goes to Pi's configured model. If needed, use `/micme conf` to choose the microphone or change **Transcription → ASR model**. `base.en` is faster than `small.en`, but can miss more technical terms.
-
-If you use [Hex](https://github.com/anomalyco/hex) with `hex` on `PATH`, `apply-pi.py` links a Pi extension that shows **● Recording** and **Transcribing…** in the footer. It reads local capture status only; Hex still handles the microphone and paste.
+`apply-pi.py` links a Pi extension that shows **● Recording** and **Transcribing…** in the footer. It reads local capture status only; Hex still handles the microphone and paste.
 
 ## Optional usage reports
 

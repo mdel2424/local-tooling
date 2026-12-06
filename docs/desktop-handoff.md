@@ -32,7 +32,7 @@ Use `/quit` on the source machine before resuming the same session on the deskto
 
 ## Offline dictation
 
-Follow the [MicMe setup](pi-workstation.md#offline-dictation) on the desktop. Install the pinned package and the faster `base.en` model locally; `psync` doesn't carry packages, models, or settings. Run `/reload`, then tap **Alt+M** to start and again to stop. Review the transcript before sending.
+Follow the [Hex setup](pi-workstation.md#offline-dictation) on the desktop. Install Hex and its model locally; `psync` doesn't carry apps, models, or settings. Run `/reload` in Pi to load the dictation indicator.
 
 ## Usage dashboard
 
