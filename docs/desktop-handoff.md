@@ -1,6 +1,6 @@
 # Desktop handoff
 
-`local-tooling` now owns the Pi installer, `psync`, the `presume` picker, and the session-summary extension. The former `.agent-context` tooling history is preserved here. The private Pi sessions repo is unchanged and stays separate. `partner-mcp` now serves Pi and Antigravity in both directions.
+`local-tooling` now owns the Pi installer, `psync`, the `presume` picker, and the session-summary extension. The former `.agent-context` tooling history is preserved here. The private Pi sessions repo stays separate; archive flags sync on their own branch. `partner-mcp` now serves Pi and Antigravity in both directions.
 
 ## Pick up on the desktop
 
@@ -25,7 +25,7 @@ Once the new links work, move a clean `~/.agent-context` checkout to Trash or to
 
 Use `/quit` on the source machine before resuming the same session on the desktop. If session sync is already set up, run `psync pull` with Pi closed. Otherwise follow the [private session sync guide](pi-sessions.md) and link the existing private Pi sessions repo. Do not copy or publish the agent directory.
 
-- `pi` starts here; `pi -c` continues the latest session here; `presume` searches across workspaces. Ctrl+X hides a session locally; `presume --archived` lets you restore it with the same key.
+- `pi` starts here; `pi -c` continues the latest session here; `presume` searches across workspaces. Ctrl+X hides a session; `presume --archived` lets you restore it with the same key. With both machines updated, `psync archive-sync` brings hides and restores across without modifying transcripts.
 - Fullscreen Pi pins the relevant prompt at the top. Page Up/Down jump between messages and Ctrl+O expands compact tool output. On existing installs, use Ctrl+T to hide thinking blocks if they're still visible.
 - The picker shows **Name · Summary · Last message · Worked on**. The highlighted entry's full summary appears below. Unnamed sessions use the working folder's name. Summaries are stored in the session and refresh in the background; set `PI_NO_SESSION_SUMMARY=1` for excerpts only.
 - `/quit` syncs when the last wrapped Pi exits. For a Kitty tab or window close, the detached worker finishes after Pi exits. If sync fails, check `.git/psync-terminal-close.log` in the sessions directory, then retry `psync push` with Pi closed.

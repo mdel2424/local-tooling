@@ -1,7 +1,6 @@
 """Local Pi session picker with a reversible archive."""
 
 import argparse
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -14,6 +13,8 @@ import subprocess
 import sys
 import time
 import unicodedata
+
+import pi_session_archive as archive
 
 MAX_LINE = 1024 * 1024
 CANCELLED = 1
@@ -184,22 +185,7 @@ def list_sessions(root, current=None):
 
 
 def archive_state(root, *, change=None):
-    # The filename includes the session's creation time and ID; moving a workspace
-    # does not usually change it. Keep the index outside the synced transcripts.
-    path = root.parent / "presume-archive.sqlite3"
-    if not path.exists():
-        if change is None:
-            return set()
-        path.touch(mode=0o600, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS archive (session TEXT PRIMARY KEY NOT NULL)")
-        if change is not None:
-            name, archived = change
-            if archived:
-                db.execute("INSERT OR IGNORE INTO archive VALUES (?)", (name,))
-            else:
-                db.execute("DELETE FROM archive WHERE session = ?", (name,))
-        return {name for (name,) in db.execute("SELECT session FROM archive")}
+    return {key for key, (_, hidden) in archive.state(root, change=change).items() if hidden}
 
 
 def relative_age(activity, now):
@@ -256,35 +242,34 @@ def choose(sessions, *, archived, query, notice):
 def select_session(root, all_sessions, *, archived=False):
     hidden = archive_state(root)
     query = notice = ""
-    while sessions := [item for item in all_sessions if (item.path.name in hidden) == archived]:
+    cancel = CANCELLED
+    keys = {item.path: archive.session_key(item.path.name) for item in all_sessions}
+    while sessions := [item for item in all_sessions if (keys[item.path] in hidden) == archived]:
         try:
             result = choose(sessions, archived=archived, query=query, notice=notice)
         except (OSError, subprocess.SubprocessError):
-            return UNAVAILABLE
+            return archive.ARCHIVED_CANCEL if notice else UNAVAILABLE
         if result.returncode in (1, 130, -2):
-            return CANCELLED
-        if result.returncode != 0:
-            return UNAVAILABLE
+            return cancel
         fields = result.stdout.split(b"\0", 3)
-        if len(fields) < 3:
-            return UNAVAILABLE
+        if result.returncode != 0 or len(fields) < 3 or fields[1] not in (b"", b"ctrl-x", b"alt-a"):
+            return archive.ARCHIVED_CANCEL if notice else UNAVAILABLE
         search, key, row = fields[:3]
-        if key not in (b"", b"ctrl-x", b"alt-a"):
-            return UNAVAILABLE
         match = re.match(rb"(0|[1-9][0-9]{0,9})\t", row)
         if not match or (index := int(match[1])) >= len(sessions):
-            return CANCELLED
+            return cancel
         selected = sessions[index]
         if not key:
             sys.stdout.buffer.write(os.fsencode(selected.path))
-            return 0
+            return archive.ARCHIVED_OPEN if notice else 0
         hidden = archive_state(root, change=(selected.path.name, not archived))
+        cancel = archive.ARCHIVED_CANCEL
         notice = "Restored. " if archived else "Archived. "
         query = os.fsdecode(search)
     kind = "archived" if archived else "visible"
     hint = " Use `presume --archived` to restore hidden sessions." if not archived and hidden else ""
     print(f"psync: {notice}No {kind} Pi sessions found.{hint}", file=sys.stderr)
-    return CANCELLED
+    return cancel
 
 
 def main():
@@ -296,7 +281,7 @@ def main():
     current = os.path.realpath(os.getcwd()) if args.cwd_only else None
     try:
         return select_session(args.root, list_sessions(args.root, current), archived=args.archived)
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"psync: cannot read or update the local archive: {exc}", file=sys.stderr)
         return CANCELLED
 

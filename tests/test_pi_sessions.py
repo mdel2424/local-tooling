@@ -5,7 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,8 +22,10 @@ def load(name, path):
     return module
 
 
-psync = load("psync", TOOLS / "psync")
-picker = load("pi_session_picker", TOOLS / "pi_session_picker.py")
+with patch.object(sys, "path", [str(TOOLS), *sys.path]):
+    psync = load("psync", TOOLS / "psync")
+    picker = load("pi_session_picker", TOOLS / "pi_session_picker.py")
+archive = psync.archive
 
 
 class SyncTests(unittest.TestCase):
@@ -97,6 +101,76 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(note.is_file())
         self.assertIn("local", self.b.text("show", f"stash@{{0}}:{path}"))
 
+    def test_existing_hidden_sessions_and_restores_sync_on_a_separate_branch(self):
+        path = self.session(self.a, "hidden")
+        key = archive.session_key(path.name)
+        with contextlib.closing(sqlite3.connect(self.a.root.parent / "presume-archive.sqlite3")) as db, db:
+            db.execute("CREATE TABLE archive (session TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO archive VALUES (?)", (path.name,))
+        self.a.push()
+        self.b.pull()
+        original = (self.b.root / path).read_bytes()
+        main = self.b.rev("HEAD")
+        self.assertEqual(picker.archive_state(self.b.root), {key})
+        self.assertEqual(self.b.text("ls-tree", "--name-only", psync.ARCHIVE_TRACKING), archive.BLOB)
+        self.assertNotIn(path.name, self.b.text("show", f"{psync.ARCHIVE_TRACKING}:{archive.BLOB}"))
+        (self.b.root / "local-only").write_text("not an archive flag")
+        self.b.git("add", "local-only")
+        index = self.b.rev(":local-only")
+        with self.b.lock("active", shared=True):
+            archive.state(self.b.root, change=(path.name, False))
+            self.b.sync_archive_remote()
+        self.a.pull()
+        self.assertEqual(archive.state(self.a.root), {key: (2, False)})
+        self.assertEqual(self.b.rev("HEAD"), main)
+        self.assertEqual((self.b.root / path).read_bytes(), original)
+        self.assertEqual(self.b.text("status", "--porcelain"), "A  local-only")
+        self.assertEqual(self.b.rev(":local-only"), index)
+        self.assertEqual(self.b.git("merge-base", main, psync.ARCHIVE_TRACKING, check=False).returncode, 1)
+
+    def test_archive_push_retries_race_and_merges_both_offline_changes(self):
+        first, second = (self.session(self.a, name) for name in ("one", "two"))
+        self.a.push()
+        self.b.pull()
+        archive.state(self.a.root, change=(first.name, True))
+        archive.state(self.b.root, change=(second.name, True))
+        real_git = self.a.git
+        pushed = False
+
+        def race(*args, **kwargs):
+            nonlocal pushed
+            if not pushed and "push" in args and args[-1].endswith(psync.ARCHIVE_DEST):
+                pushed = True
+                self.b.sync_archive_remote()
+            return real_git(*args, **kwargs)
+
+        with patch.object(self.a, "git", side_effect=race):
+            self.a.sync_archive_remote()
+        self.assertTrue(pushed)
+        self.b.pull()
+        expected = {archive.session_key(p.name): (1, True) for p in (first, second)}
+        self.assertEqual(archive.state(self.a.root), archive.state(self.b.root))
+        self.assertEqual(archive.state(self.b.root), expected)
+        self.assertEqual(self.b.text("rev-list", "--count", psync.ARCHIVE_TRACKING), "2")
+
+    def test_archive_rejects_unrelated_branch_files_and_keeps_flags(self):
+        path = self.session(self.a, "alpha")
+        self.a.push()
+        self.a.git("push", "origin", f"HEAD:{psync.ARCHIVE_DEST}")
+        archive.state(self.b.root, change=(path.name, True))
+        with self.assertRaisesRegex(psync.SyncError, "archive branch must contain only archive.json"):
+            self.b.sync_archive_remote()
+        self.assertEqual(picker.archive_state(self.b.root), {archive.session_key(path.name)})
+        self.assertEqual(self.b.rev(psync.ARCHIVE_TRACKING), self.a.rev("HEAD"))
+
+    def test_conflicting_flags_prefer_restore_at_same_version(self):
+        filename = "session.jsonl"
+        key = archive.session_key(filename)
+        archive.state(self.a.root, change=(filename, True))
+        self.assertEqual(archive.state(self.a.root, remote={key: (1, False)}), {key: (1, False)})
+        self.assertEqual(archive.state(self.a.root, remote={key: (1, True)}), {key: (1, False)})
+        self.assertEqual(archive.state(self.a.root, change=(filename, True)), {key: (2, True)})
+
     def test_rejects_manual_bad_commits_and_pending_index(self):
         path = self.session(self.a, "alpha")
         (self.a.root / path).write_text("not a Pi transcript\n")
@@ -154,6 +228,24 @@ sys.stdout.buffer.write(os.fsencode(selected))
             self.assertEqual(self.a.launch(["--resume"], "/not-started", picker=True), 0)
             push.assert_not_called()
 
+    def test_archive_only_picker_exit_publishes_flags_without_launching_pi(self):
+        path = self.session(self.a, "picker")
+        self.a.push()
+        script = f'''
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(TOOLS)!r})
+import pi_session_archive as archive
+archive.state(Path(sys.argv[1]), change=({path.name!r}, True))
+raise SystemExit(archive.ARCHIVED_CANCEL)
+'''
+        with self.fake_picker(script), \
+                patch.object(self.a, "sync_archive_remote", wraps=self.a.sync_archive_remote) as sync_flags:
+            self.assertEqual(self.a.launch(["--resume"], "/not-started", picker=True), 0)
+            sync_flags.assert_called_once_with()
+        self.b.pull()
+        self.assertEqual(picker.archive_state(self.b.root), {archive.session_key(path.name)})
+
     def test_resume_native_opt_out_strips_wrapper_flag(self):
         self.assertEqual(self.a.pick_resume(["--resume", "--native", "--offline"]),
                          (["--resume", "--offline"], False))
@@ -177,12 +269,12 @@ class PickerTests(unittest.TestCase):
             accept = subprocess.CompletedProcess([], 0, b"\0ctrl-x\0" + b"0\tfixture\0")
             with patch.object(picker, "choose", return_value=accept) as choose, \
                     patch.object(picker.sys.stdout.buffer, "write") as stdout, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(picker.select_session(root, sessions), archive.ARCHIVED_CANCEL)
+                self.assertEqual(choose.call_count, 1)
+                self.assertEqual(picker.archive_state(root), {archive.session_key(path.name)})
                 self.assertEqual(picker.select_session(root, sessions), picker.CANCELLED)
                 self.assertEqual(choose.call_count, 1)
-                self.assertEqual(picker.archive_state(root), {path.name})
-                self.assertEqual(picker.select_session(root, sessions), picker.CANCELLED)
-                self.assertEqual(choose.call_count, 1)
-                self.assertEqual(picker.select_session(root, sessions, archived=True), picker.CANCELLED)
+                self.assertEqual(picker.select_session(root, sessions, archived=True), archive.ARCHIVED_CANCEL)
                 self.assertEqual(picker.archive_state(root), set())
                 stdout.assert_not_called()
             self.assertTrue((root.parent / "presume-archive.sqlite3").is_file())

@@ -9,11 +9,17 @@ psync init OWNER/pi-sessions  # Verifies privacy; does not upload
 psync pull
 ```
 
+## Archive sync
+
+Both devices need the updated tooling and the same private Pi sessions repo. Existing hidden sessions migrate automatically. The picker saves changes locally, syncs them when it closes, and fetches archive flags before it opens. The `presume-archive` branch holds only hashed session keys and hide/restore flags; it does not change `main` or any transcript.
+
+`psync archive-sync` retries offline changes or refreshes the archive without touching transcripts, even while Pi is running. Without a configured remote, archiving stays local. If two devices change the same flag at the same revision offline, restore wins.
+
 ## Daily use
 
 - `pi` starts in the current directory. `pi -c` continues this directory's latest session. Both pull before opening when possible.
-- `presume` lists sessions by most recent work first, showing the name, a short summary, the last message you sent, and when work last happened. The highlighted row's full summary appears below. Enter opens it in its recorded workspace; Esc cancels without pushing. On `/quit`, the Bash/Zsh shell returns in the workspace Pi was using. Use `--cwd-only` to limit the list or `--native` for Pi's own picker. If `fzf` is unavailable, Pi's picker is used.
-- Press **Ctrl+X** in `presume` to hide the highlighted session. Run `presume --archived` and press **Ctrl+X** there to restore it. Alt+A is also accepted when the terminal passes it through. Hiding is local; Pi's `-c` and `--resume` still see the session.
+- `presume` lists sessions by most recent work first, showing the name, a short summary, the last message you sent, and when work last happened. The highlighted row's full summary appears below. Enter opens it in its recorded workspace; Esc leaves without opening a session. On `/quit`, the Bash/Zsh shell returns in the workspace Pi was using. Use `--cwd-only` to limit the list or `--native` for Pi's own picker. If `fzf` is unavailable, Pi's picker is used.
+- Press **Ctrl+X** in `presume` to hide the highlighted session. Run `presume --archived` and press **Ctrl+X** there to restore it. Alt+A is also accepted. This only affects `presume`; Pi's `-c` and `--resume` still see the session.
 - Pi defaults unnamed interactive sessions to the working folder's name and keeps explicit `/name` values. Older sessions show an excerpt until Pi saves a summary. After a completed turn, the session model can refresh the summary in the background (at most once a minute per open session). Only short user and assistant text excerpts are sent, not tool logs or attachments. The summary is saved in the transcript and syncs with it. For excerpts only, set `PI_NO_SESSION_SUMMARY=1`.
 - The last wrapped session to exit pushes after Pi stops writing. `/quit` waits for the push; closing a Kitty tab or window leaves a detached process to finish it. See `~/.pi/agent/sessions/.git/psync-terminal-close.log` for the result. A hard kill cannot save anything Pi hasn't written to disk.
 - `psync status`, `psync pull [--stash]`, and `psync push` are for maintenance. After a network failure or machine shutdown, retry `psync push` with Pi closed. If the same session was edited on both devices, both Git versions are kept and sync stops for manual resolution.

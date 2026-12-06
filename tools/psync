@@ -11,9 +11,14 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 
+import pi_session_archive as archive
+
+ARCHIVE_DEST = f"refs/heads/{archive.BRANCH}"
+ARCHIVE_TRACKING = f"refs/remotes/origin/{archive.BRANCH}"
 MAX_SIZE = 95 * 1024 * 1024
 REPO_NAME = re.compile(r"[\w-]+/[\w.-]+", re.ASCII)
 SESSION_NAME = re.compile(
@@ -104,6 +109,61 @@ class Sync:
             raise SyncError("The remote contains non-Pi paths; use a separate, initially empty Pi sessions repo.")
         return remote
 
+    def archive_from(self, remote):
+        if not remote:
+            return {}
+        entries = self.paths("ls-tree", "-z", remote)
+        if len(entries) != 1 or not re.fullmatch(r"100644 blob [0-9a-f]+\t" + re.escape(archive.BLOB), entries[0]):
+            raise SyncError("The archive branch must contain only archive.json.")
+        blob = f"{remote}:{archive.BLOB}"
+        if int(self.text("cat-file", "-s", blob)) > archive.MAX_BYTES:
+            raise SyncError("The archive branch exceeds its size limit.")
+        return archive.decode(self.git("cat-file", "blob", blob).stdout)
+
+    def archive_commit(self, flags, parent):
+        blob = self.git("hash-object", "-w", "--stdin", input=archive.encode(flags)).stdout.decode().strip()
+        entry = f"100644 blob {blob}\t{archive.BLOB}\n".encode()
+        tree = self.git("mktree", input=entry).stdout.decode().strip()
+        # Parent only the archive tip, never main. No checkout, Git index, or transcript write.
+        return self.text("-c", "user.name=Pi Session Sync", "-c", "user.email=pi-sync@local.invalid",
+                         "-c", "commit.gpgSign=false", "commit-tree", tree,
+                         *(["-p", parent] if parent else []), "-m", "Sync Pi archive flags")
+
+    def sync_archive(self, remote_main, *, upload=False):
+        """Merge flags after a privacy-checked fetch and under the Git lock."""
+        for attempt in range(2):
+            tip = self.rev(ARCHIVE_TRACKING)
+            remote = self.archive_from(tip)
+            flags = archive.state(self.root, remote=remote)
+            # Keep main as the first remote branch, including for older psync clients.
+            if not upload or not remote_main or flags == remote:
+                return
+            commit = self.archive_commit(flags, tip)
+            pushed = self.git("-c", "push.followTags=false", "push", "origin", f"{commit}:{ARCHIVE_DEST}", check=False)
+            if pushed.returncode == 0:
+                return
+            if not attempt:
+                # Another device may have pushed first. Merge its new tip once and retry without force.
+                remote_main = self.fetch()
+                if self.rev(ARCHIVE_TRACKING) != tip:
+                    continue
+            raise SyncError(pushed.stderr.decode(errors="replace").strip() or "Archive push failed.")
+
+    def archive_when_possible(self, remote, *, upload=False):
+        try:
+            self.sync_archive(remote, upload=upload)
+        except (SyncError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+            self.archive_warning(exc)
+
+    @staticmethod
+    def archive_warning(exc):
+        print(f"psync: archive sync failed; retry `psync archive-sync`: {exc}", file=sys.stderr)
+
+    def sync_archive_remote(self):
+        self.verify_repo()
+        with self.lock("git"):
+            self.sync_archive(self.fetch(), upload=True)
+
     def rev(self, ref):
         return self.git("rev-parse", "--verify", "--quiet", ref, check=False).stdout.decode().strip()
 
@@ -125,7 +185,13 @@ class Sync:
 
     def pull(self, *, stash=False):
         self.require_clean_index()
-        remote, head = self.fetch(), self.rev("HEAD")
+        remote = self.fetch()
+        self.archive_when_possible(remote)
+        self.apply_pull(remote, stash=stash)
+
+    def apply_pull(self, remote, *, stash=False):
+        self.require_clean_index()
+        head = self.rev("HEAD")
         if not remote or remote == head:
             return
         if head:
@@ -198,6 +264,7 @@ class Sync:
             self.git("commit", "-m", message or f"Sync Pi sessions from {label}")
         try:
             remote = self.fetch()
+            self.archive_when_possible(remote, upload=True)
             head = self.rev("HEAD")
             if not head:
                 if remote:
@@ -224,6 +291,8 @@ class Sync:
                             self.git("rebase", "--abort")
                         raise
             self.git("-c", "push.followTags=false", "push", "-u", "origin", "refs/heads/main:refs/heads/main")
+            if not remote:  # main now exists, so we can publish archive flags too.
+                self.archive_when_possible(head, upload=True)
         except (SyncError, subprocess.TimeoutExpired, OSError) as exc:
             raise SyncError(f"{exc}\nLocal sessions are intact; retry `psync push` after resolving this.") from exc
 
@@ -257,16 +326,24 @@ class Sync:
             self.verify_repo()
             with self.lock("git"):
                 try:
+                    remote = self.fetch()
+                    self.archive_when_possible(remote, upload=True)
                     with self.lock("active", nonblocking=True):
-                        self.pull_when_possible()
+                        self.apply_pull(remote)
                 except BlockingIOError:
                     pass
-        # Don't hold the active lock while the picker is waiting for input. A different
-        # wrapped Pi can finish its normal push even if this chooser is left open.
+                except (SyncError, OSError, subprocess.TimeoutExpired) as exc:
+                    print(f"psync: using local sessions: {exc}", file=sys.stderr)
+        # Keep the picker independent of transcript writers and sync any flag changes when it closes.
         result = subprocess.run([sys.executable, str(picker), str(self.root), *picker_flags], stdout=subprocess.PIPE)
-        if result.returncode in (1, 130, -2):
+        if result.returncode in (archive.ARCHIVED_CANCEL, archive.ARCHIVED_OPEN) and self.gitdir.exists():
+            try:
+                self.sync_archive_remote()
+            except (SyncError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+                self.archive_warning(exc)
+        if result.returncode in (1, 130, -2, archive.ARCHIVED_CANCEL):
             return None, True
-        if result.returncode == 0:
+        if result.returncode in (0, archive.ARCHIVED_OPEN):
             chosen = Path(os.fsdecode(result.stdout))
             if (chosen.parent.parent == self.root and session_id(str(chosen.relative_to(self.root)))
                     and not chosen.is_symlink() and not chosen.parent.is_symlink() and chosen.is_file()):
@@ -398,6 +475,7 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("init", help="Link the default Pi sessions directory to an existing private GitHub repo").add_argument("repo")
     commands.add_parser("status", help="Show local status (no network)")
+    commands.add_parser("archive-sync", help="Sync archive flags only, without opening or modifying transcripts")
     commands.add_parser("pull", help="Fetch and fast-forward only").add_argument(
         "--stash", action="store_true", help="Stash local transcript changes before fast-forwarding")
     commands.add_parser("push", help="Commit new/changed sessions and push").add_argument("message", nargs="?")
@@ -416,6 +494,8 @@ def main():
     try:
         if args.action == "init":
             sync.setup(args.repo)
+        elif args.action == "archive-sync":
+            sync.sync_archive_remote()
         elif args.action in LAUNCH_COMMANDS:
             binary = pi_binary()
             picker = args.action == "presume"
@@ -437,7 +517,7 @@ def main():
         return 0
     except BlockingIOError:
         print("psync: a wrapped Pi session is still running.", file=sys.stderr)
-    except (SyncError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
+    except (SyncError, subprocess.TimeoutExpired, OSError, ValueError, sqlite3.Error) as exc:
         print(f"psync: {exc}", file=sys.stderr)
     except KeyboardInterrupt:
         return 130
