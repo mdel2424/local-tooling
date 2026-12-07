@@ -45,9 +45,10 @@ test("AGY reads Gemini only and omits unavailable reset time", () => {
   assert.equal(countdown(4.5 * hour), "4h30m");
 });
 
-test("Codex cutoff is strictly below 10% and does not use expired or stale windows", () => {
+test("Codex cutoff is strictly below 25% for both windows and ignores stale readings", () => {
   const entry = (remaining, resetAt = now + hour, observedAt = now) => ({ remaining, resetAt, observedAt });
-  assert.deepEqual(lowCodexWindows({ "5h": entry(10), wk: entry(9.9) }, now), ["wk 9%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(24.9) }, now), ["wk 24%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(24.9), wk: entry(25) }, now), ["5h 24%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(0.5) }, now), ["5h 0%", "wk 0%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(0.5) }, now, true), ["5h 0%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(2, now), wk: entry(1, now + hour, now - 169 * hour) }, now), []);
@@ -67,7 +68,7 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   process.env.PI_CODING_AGENT_DIR = dir;
   delete process.env.PI_ALLOW_LOW_CODEX;
   const at = Date.now();
-  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 7, observedAt: at, resetAt: at + hour } }));
+  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 24, observedAt: at, resetAt: at + hour } }));
   const events = {};
   let draft = "";
   let warning = "";
@@ -95,7 +96,7 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   await events.before_agent_start(otherTurn, otherProvider);
   assert.equal(otherTurn.systemPromptOptions.promptGuidelines, undefined);
 
-  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 10, observedAt: at + 1, resetAt: at + hour } }));
+  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 25, observedAt: at + 1, resetAt: at + hour } }));
   const normal = makeTurn();
   await events.before_agent_start(normal, ctx);
   assert.equal(normal.systemPromptOptions.promptGuidelines, undefined);

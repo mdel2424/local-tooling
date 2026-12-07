@@ -8,6 +8,7 @@ const windows = ["5h", "wk"] as const;
 const slots = ["primary", "secondary"] as const;
 const providers = ["chatgpt", "agy"] as const;
 const chatgptProvider = "openai-codex"; // Pi's provider ID, not a CLI dependency.
+const lowCodexThreshold = 25;
 const agyDelegate = "mcp__agy_partner__delegate_to_agy";
 const lowCodexGuidance = `Low Codex quota: keep coordinating and replying in Pi, but use ${agyDelegate} for the substantive work on nontrivial requests. Make one scoped handoff early rather than doing the same investigation or edits locally first. Choose the role that fits, ask AGY for a concise result with files changed and checks run, and verify the outcome without redoing the work. Use the existing approval flow for AGY handoffs; if declined or unavailable, do not retry automatically. Answer simple questions directly and honor user requests to work solo.`;
 type Window = typeof windows[number];
@@ -93,7 +94,7 @@ export function quotaText(window: Window, value: Quota, now: number): string {
 export function lowCodexWindows(snapshot: Snapshot, now: number, exhaustedOnly = false) {
   return windows.flatMap((window) => {
     const value = snapshot[window];
-    if (!value || (exhaustedOnly ? value.remaining !== 0 : value.remaining >= 10)) return [];
+    if (!value || (exhaustedOnly ? value.remaining !== 0 : value.remaining >= lowCodexThreshold)) return [];
     const duration = (window === "5h" ? 300 : 10080) * minute;
     const age = now - value.observedAt;
     const current = age >= -minute && age <= duration &&
