@@ -54,3 +54,5 @@ Install [Hex](https://github.com/anomalyco/hex/blob/dev/docs/linux.md) separatel
 These reports count recorded tokens; `/quota` and `agy usage` show remaining account quota and resets, not what each conversation consumed.
 
 Below 25% remaining in either the five-hour or weekly Codex quota window, GPT stays in Pi and prefers delegating substantial work to AGY through the existing approval flow. Coordination still uses Codex quota. At 0%, Pi keeps new interactive prompts as drafts and suggests running `agy` directly. Expired or missing readings don't trigger the safeguard. To bypass it, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.
+
+At **5% weekly remaining or less**, Pi asks GPT to save and refresh a short private checkpoint for substantive work. `/agy-handoff` shows its path without spending quota. Run `agy` in the same workspace and ask it to continue from that file. Pi doesn't send it automatically. If the limit hits before a checkpoint is written, the existing Pi session and draft are still available.

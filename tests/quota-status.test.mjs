@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import extension, { agyGemini, chatgptEvent, chatgptHeaders, countdown, lowCodexWindows, quotaText } from "../pi/quota-status.ts";
+import extension, { agyGemini, chatgptEvent, chatgptHeaders, countdown, lowCodexWindows, quotaText, weeklyHandoffDue } from "../pi/quota-status.ts";
 
 const now = Date.parse("2026-12-05T04:00:00Z");
 const hour = 3_600_000;
@@ -55,6 +55,14 @@ test("Codex cutoff is strictly below 25% for both windows and ignores stale read
   assert.deepEqual(lowCodexWindows({ "5h": { remaining: 3, observedAt: now - 10 * 60_000 } }, now), []);
 });
 
+test("handoff starts at 5% weekly, not five-hour quota, and ignores expired readings", () => {
+  const entry = (remaining, resetAt = now + hour) => ({ remaining, resetAt, observedAt: now });
+  assert.equal(weeklyHandoffDue({ wk: entry(5) }, now), true);
+  assert.equal(weeklyHandoffDue({ wk: entry(5.1), "5h": entry(0) }, now), false);
+  assert.equal(weeklyHandoffDue({ wk: entry(1, now) }, now), false);
+  assert.equal(weeklyHandoffDue({ "5h": entry(2) }, now), false);
+});
+
 test("low Codex quota prefers approved AGY delegation; only exhausted quota holds the draft", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-codex-cutoff-"));
   const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((name) => [name, process.env[name]]));
@@ -70,12 +78,17 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   const at = Date.now();
   await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 24, observedAt: at, resetAt: at + hour } }));
   const events = {};
+  const commands = {};
+  const tools = {};
   let draft = "";
   let warning = "";
-  extension({ on: (name, callback) => { events[name] = callback; }, registerCommand: () => {},
+  extension({ on: (name, callback) => { events[name] = callback; },
+    registerCommand: (name, command) => { commands[name] = command; },
+    registerTool: (tool) => { tools[tool.name] = tool; },
     exec: () => assert.fail("the guard must not send the draft or launch a command"),
-  });
-  const ctx = { mode: "tui", model: { provider: "openai-codex" }, ui: {
+  }, undefined, async () => ({}));
+  const ctx = { mode: "tui", model: { provider: "openai-codex" }, cwd: "/work/project",
+    sessionManager: { getSessionId: () => "session/fixture" }, ui: {
     getEditorText: () => draft,
     setEditorText: (text) => { draft = text; },
     notify: (message) => { warning = message; },
@@ -101,7 +114,32 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   await events.before_agent_start(normal, ctx);
   assert.equal(normal.systemPromptOptions.promptGuidelines, undefined);
 
-  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 0, observedAt: at + 2, resetAt: at + hour } }));
+  await commands["agy-handoff"].handler("", ctx);
+  assert.match(warning, /No private AGY checkpoint/);
+  const quotaFile = join(dir, "quota-chatgpt.json");
+  await writeFile(quotaFile, JSON.stringify({ wk: { remaining: 5, observedAt: at + 2, resetAt: at + hour } }));
+  const critical = makeTurn([]);
+  await events.before_agent_start(critical, ctx);
+  assert.deepEqual(critical.systemPromptOptions.selectedTools, ["agy_checkpoint"]);
+  assert.match(critical.systemPromptOptions.promptGuidelines[0], /call agy_checkpoint early/);
+  const save = (summary) => tools.agy_checkpoint.execute("call", { summary }, undefined, undefined, ctx);
+  await assert.rejects(save("é".repeat(2001)), /4000 bytes/);
+  await save("Initial implementation.");
+  await save("Next: run the targeted test.");
+  const checkpointDir = join(dir, "agy-handoffs");
+  const [name, ...others] = await readdir(checkpointDir);
+  assert.deepEqual(others, []);
+  assert.match(name, /^[0-9a-f]{24}\.md$/);
+  const file = join(checkpointDir, name);
+  assert.equal((await lstat(checkpointDir)).mode & 0o777, 0o700);
+  assert.equal((await lstat(file)).mode & 0o777, 0o600);
+  const note = await readFile(file, "utf8");
+  assert.match(note, /Workspace: \/work\/project[\s\S]*Next: run the targeted test\./);
+  assert.doesNotMatch(note, /Initial implementation|Review this draft/);
+  await commands["agy-handoff"].handler("", ctx);
+  assert.ok(warning.includes(file));
+
+  await writeFile(quotaFile, JSON.stringify({ wk: { remaining: 0, observedAt: at + 3, resetAt: at + hour } }));
   assert.deepEqual(await events.input(event, ctx), { action: "handled" });
   assert.equal(draft, event.text);
   assert.match(warning, /Codex exhausted \(wk 0%\).*agy/);

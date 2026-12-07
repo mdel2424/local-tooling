@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -9,6 +9,10 @@ const slots = ["primary", "secondary"] as const;
 const providers = ["chatgpt", "agy"] as const;
 const chatgptProvider = "openai-codex"; // Pi's provider ID, not a CLI dependency.
 const lowCodexThreshold = 25;
+const handoffThreshold = 5;
+const checkpointTool = "agy_checkpoint";
+const checkpointLimit = 4_000;
+const checkpointGuidance = `Weekly Codex quota is at or below 5%. For substantive work, call ${checkpointTool} early, before long operations or delegating, and update it when progress matters. Keep a concise, self-contained note: workspace goal, progress and changed paths, checks run, unresolved work and the next concrete step. Include no secrets, unnecessary personal data, or transcript dumps. Keep it local; any AGY delegation still uses the existing approval flow.`;
 const agyDelegate = "mcp__agy_partner__delegate_to_agy";
 const lowCodexGuidance = `Low Codex quota: keep coordinating and replying in Pi, but use ${agyDelegate} for the substantive work on nontrivial requests. Make one scoped handoff early rather than doing the same investigation or edits locally first. Choose the role that fits, ask AGY for a concise result with files changed and checks run, and verify the outcome without redoing the work. Use the existing approval flow for AGY handoffs; if declined or unavailable, do not retry automatically. Answer simple questions directly and honor user requests to work solo.`;
 type Window = typeof windows[number];
@@ -91,16 +95,31 @@ export function quotaText(window: Window, value: Quota, now: number): string {
   return `${window} ${pct}%${value.resetAt === undefined ? "" : `/${countdown(value.resetAt - now)}`}`;
 }
 
+function currentQuota(snapshot: Snapshot, window: Window, now: number): Quota | undefined {
+  const value = snapshot[window];
+  if (!value) return;
+  const duration = (window === "5h" ? 300 : 10080) * minute;
+  const age = now - value.observedAt;
+  const current = age >= -minute && age <= duration &&
+    (value.resetAt !== undefined ? value.resetAt > now : age <= 5 * minute);
+  return current ? value : undefined;
+}
+
 export function lowCodexWindows(snapshot: Snapshot, now: number, exhaustedOnly = false) {
   return windows.flatMap((window) => {
-    const value = snapshot[window];
+    const value = currentQuota(snapshot, window, now);
     if (!value || (exhaustedOnly ? value.remaining !== 0 : value.remaining >= lowCodexThreshold)) return [];
-    const duration = (window === "5h" ? 300 : 10080) * minute;
-    const age = now - value.observedAt;
-    const current = age >= -minute && age <= duration &&
-      (value.resetAt !== undefined ? value.resetAt > now : age <= 5 * minute);
-    return current ? [`${window} ${Math.floor(value.remaining)}%`] : [];
+    return [`${window} ${Math.floor(value.remaining)}%`];
   });
+}
+
+export function weeklyHandoffDue(snapshot: Snapshot, now: number): boolean {
+  return (currentQuota(snapshot, "wk", now)?.remaining ?? 100) <= handoffThreshold;
+}
+
+async function checkpointSchema() {
+  const { Type } = await import("typebox");
+  return Type.Object({ summary: Type.String({ minLength: 1, maxLength: checkpointLimit }) });
 }
 
 function merge(current: Snapshot, incoming: Snapshot) {
@@ -167,8 +186,14 @@ function shortenNumber(count: number): string {
 
 const plain = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, " ");
 
-export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTools> = () => import("@earendil-works/pi-tui")) {
+export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTools> = () => import("@earendil-works/pi-tui"),
+    loadCheckpointSchema = checkpointSchema) {
   const cacheRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  const checkpointDir = join(cacheRoot, "agy-handoffs");
+  const checkpointFile = (ctx: ExtensionContext) => {
+    const session = createHash("sha256").update(ctx.sessionManager.getSessionId()).digest("hex").slice(0, 24);
+    return join(checkpointDir, `${session}.md`);
+  };
   const cacheFile = (provider: Provider) => join(cacheRoot, `quota-${provider}.json`);
   const snapshots: Record<Provider, Snapshot> = { chatgpt: {}, agy: {} };
   const pending: Partial<Record<Provider, Promise<void>>> = {};
@@ -339,23 +364,69 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   });
   const guardsCodex = (ctx: ExtensionContext) => ctx.mode === "tui" && ctx.model?.provider === chatgptProvider &&
     process.env.PI_ALLOW_LOW_CODEX !== "1";
-  const checkCodex = async (exhaustedOnly = false) => {
+  const refreshCodex = async () => {
     const now = Date.now();
     merge(snapshots.chatgpt, await readCache(cacheFile("chatgpt"), now));
-    return lowCodexWindows(snapshots.chatgpt, now, exhaustedOnly);
+    return now;
+  };
+  let checkpointRegistered = false;
+  const registerCheckpoint = async () => {
+    if (checkpointRegistered) return;
+    const parameters = await loadCheckpointSchema();
+    pi.registerTool({
+      name: checkpointTool,
+      label: "AGY handoff checkpoint",
+      description: "Save a concise local handoff note for this Pi session. Does not send it to AGY.",
+      defaultActive: false,
+      parameters,
+      async execute(_id, { summary }, signal, _update, ctx) {
+        const text = summary.trim();
+        if (!text || Buffer.byteLength(text, "utf8") > checkpointLimit) throw new Error("Checkpoint must be 1–4000 bytes.");
+        if (!guardsCodex(ctx) || !weeklyHandoffDue(snapshots.chatgpt, await refreshCodex())) {
+          throw new Error("Weekly Codex quota must be at or below 5% to save a checkpoint.");
+        }
+        signal?.throwIfAborted();
+        await mkdir(checkpointDir, { mode: 0o700, recursive: true });
+        const directory = await lstat(checkpointDir);
+        if (!directory.isDirectory() || directory.mode & 0o077) throw new Error("Checkpoint directory is not private.");
+        const file = checkpointFile(ctx);
+        const tmp = `${file}.${randomUUID()}.tmp`;
+        try {
+          const header = `# AGY handoff\n\nWorkspace: ${plain(ctx.cwd)}\nUpdated: ${new Date().toISOString()}\n\n`;
+          await writeFile(tmp, header + text + "\n", { mode: 0o600, flag: "wx" });
+          signal?.throwIfAborted();
+          await rename(tmp, file);
+        } finally { await unlink(tmp).catch(() => {}); }
+        return { content: [{ type: "text", text: "Private checkpoint saved. Use /agy-handoff to find it." }], details: {} };
+      },
+    });
+    checkpointRegistered = true;
   };
   pi.on("input", async (event, ctx) => {
     if (event.source !== "interactive" || !guardsCodex(ctx)) return;
-    const exhausted = await checkCodex(true);
+    const exhausted = lowCodexWindows(snapshots.chatgpt, await refreshCodex(), true);
     if (!exhausted.length) return;
     if (!ctx.ui.getEditorText()) ctx.ui.setEditorText(event.text);
-    ctx.ui.notify(`Codex exhausted (${exhausted.join(", ")}). Run agy in this workspace or switch with /model.`, "warning");
+    ctx.ui.notify(`Codex exhausted (${exhausted.join(", ")}). Use /agy-handoff before continuing with agy, or switch with /model.`, "warning");
     return { action: "handled" };
   });
   pi.on("before_agent_start", async ({ systemPromptOptions }, ctx) => {
-    if (!guardsCodex(ctx) || !systemPromptOptions.selectedTools.includes(agyDelegate) || !(await checkCodex()).length) return;
-    const rules = systemPromptOptions.promptGuidelines ??= [];
-    if (!rules.includes(lowCodexGuidance)) rules.push(lowCodexGuidance);
+    const now = guardsCodex(ctx) ? await refreshCodex() : undefined;
+    const tools = systemPromptOptions.selectedTools;
+    const addRule = (rule: string) => {
+      const rules = systemPromptOptions.promptGuidelines ??= [];
+      if (!rules.includes(rule)) rules.push(rule);
+    };
+    if (now !== undefined && weeklyHandoffDue(snapshots.chatgpt, now)) {
+      await registerCheckpoint();
+      if (!tools.includes(checkpointTool)) tools.push(checkpointTool);
+      addRule(checkpointGuidance);
+    } else if (tools.includes(checkpointTool)) {
+      systemPromptOptions.selectedTools = tools.filter((tool) => tool !== checkpointTool);
+    }
+    if (now !== undefined && tools.includes(agyDelegate) && lowCodexWindows(snapshots.chatgpt, now).length) {
+      addRule(lowCodexGuidance);
+    }
   });
   pi.on("after_provider_response", ({ headers }, ctx) => {
     if (ctx.mode === "tui" && ctx.model?.provider === chatgptProvider) update("chatgpt", chatgptHeaders(headers, Date.now()));
@@ -371,6 +442,17 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     shutdown.abort();
     clearTimeout(timer);
     await Promise.all(Object.values(pending));
+  });
+
+  pi.registerCommand("agy-handoff", {
+    description: "Find this session's private AGY checkpoint without spending model quota",
+    handler: async (_args, ctx) => {
+      const file = checkpointFile(ctx);
+      const exists = await lstat(file).then((stat) => stat.isFile() && !(stat.mode & 0o077)).catch(() => false);
+      ctx.ui.notify(exists
+        ? `Run agy in this workspace and ask it to continue from:\n${plain(file)}`
+        : "No private AGY checkpoint for this session yet. Draft and session history are unchanged.", "info");
+    },
   });
 
   pi.registerCommand("quota", {
