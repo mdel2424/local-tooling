@@ -9,10 +9,10 @@ const slots = ["primary", "secondary"] as const;
 const providers = ["chatgpt", "agy"] as const;
 const chatgptProvider = "openai-codex"; // Pi's provider ID, not a CLI dependency.
 const lowCodexThreshold = 25;
-const handoffThreshold = 5;
+const handoffThreshold = 1;
 const checkpointTool = "agy_checkpoint";
 const checkpointLimit = 4_000;
-const checkpointGuidance = `Weekly Codex quota is at or below 5%. For substantive work, call ${checkpointTool} early, before long operations or delegating, and update it when progress matters. Keep a concise, self-contained note: workspace goal, progress and changed paths, checks run, unresolved work and the next concrete step. Include no secrets, unnecessary personal data, or transcript dumps. Keep it local; any AGY delegation still uses the existing approval flow.`;
+const checkpointGuidance = `Weekly Codex quota is at or below ${handoffThreshold}%. For substantive work, call ${checkpointTool} early, before long operations or delegating, and update it when progress matters. Keep a concise, self-contained note: workspace goal, progress and changed paths, checks run, unresolved work and the next concrete step. Include no secrets, unnecessary personal data, or transcript dumps. Keep it local; any AGY delegation still uses the existing approval flow.`;
 const agyDelegate = "mcp__agy_partner__delegate_to_agy";
 const lowCodexGuidance = `Low Codex quota: keep coordinating and replying in Pi, but use ${agyDelegate} for the substantive work on nontrivial requests. Make one scoped handoff early rather than doing the same investigation or edits locally first. Choose the role that fits, ask AGY for a concise result with files changed and checks run, and verify the outcome without redoing the work. Use the existing approval flow for AGY handoffs; if declined or unavailable, do not retry automatically. Answer simple questions directly and honor user requests to work solo.`;
 type Window = typeof windows[number];
@@ -383,7 +383,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
         const text = summary.trim();
         if (!text || Buffer.byteLength(text, "utf8") > checkpointLimit) throw new Error("Checkpoint must be 1–4000 bytes.");
         if (!guardsCodex(ctx) || !weeklyHandoffDue(snapshots.chatgpt, await refreshCodex())) {
-          throw new Error("Weekly Codex quota must be at or below 5% to save a checkpoint.");
+          throw new Error(`Weekly Codex quota must be at or below ${handoffThreshold}% to save a checkpoint.`);
         }
         signal?.throwIfAborted();
         await mkdir(checkpointDir, { mode: 0o700, recursive: true });

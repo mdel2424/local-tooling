@@ -55,10 +55,10 @@ test("Codex cutoff is strictly below 25% for both windows and ignores stale read
   assert.deepEqual(lowCodexWindows({ "5h": { remaining: 3, observedAt: now - 10 * 60_000 } }, now), []);
 });
 
-test("handoff starts at 5% weekly, not five-hour quota, and ignores expired readings", () => {
+test("handoff starts at 1% weekly, not five-hour quota, and ignores expired readings", () => {
   const entry = (remaining, resetAt = now + hour) => ({ remaining, resetAt, observedAt: now });
-  assert.equal(weeklyHandoffDue({ wk: entry(5) }, now), true);
-  assert.equal(weeklyHandoffDue({ wk: entry(5.1), "5h": entry(0) }, now), false);
+  assert.equal(weeklyHandoffDue({ wk: entry(1) }, now), true);
+  assert.equal(weeklyHandoffDue({ wk: entry(1.1), "5h": entry(0) }, now), false);
   assert.equal(weeklyHandoffDue({ wk: entry(1, now) }, now), false);
   assert.equal(weeklyHandoffDue({ "5h": entry(2) }, now), false);
 });
@@ -117,7 +117,7 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   await commands["agy-handoff"].handler("", ctx);
   assert.match(warning, /No private AGY checkpoint/);
   const quotaFile = join(dir, "quota-chatgpt.json");
-  await writeFile(quotaFile, JSON.stringify({ wk: { remaining: 5, observedAt: at + 2, resetAt: at + hour } }));
+  await writeFile(quotaFile, JSON.stringify({ wk: { remaining: 1, observedAt: at + 2, resetAt: at + hour } }));
   const critical = makeTurn([]);
   await events.before_agent_start(critical, ctx);
   assert.deepEqual(critical.systemPromptOptions.selectedTools, ["agy_checkpoint"]);
