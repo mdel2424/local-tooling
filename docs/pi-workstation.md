@@ -53,4 +53,4 @@ Install [Hex](https://github.com/anomalyco/hex/blob/dev/docs/linux.md) separatel
 
 These reports count recorded tokens; `/quota` and `agy usage` show remaining account quota and resets, not what each conversation consumed.
 
-Pi keeps new interactive Codex prompts in the editor when the latest known five-hour or weekly quota is below 10%. It ignores expired or missing readings and does not interrupt an in-flight turn. AGY is a separate agent, not a Pi model provider: run `agy` in the workspace to continue there. Pi does not forward prompts automatically. To override deliberately, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.
+Below 10% remaining in either current Codex quota window, GPT stays in Pi and prefers delegating substantial work to AGY through the existing approval flow. Coordination still uses Codex quota. At 0%, Pi keeps new interactive prompts as drafts and suggests running `agy` directly. Expired or missing readings don't trigger the safeguard. To bypass it, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.

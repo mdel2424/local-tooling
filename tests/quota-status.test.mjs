@@ -48,12 +48,13 @@ test("AGY reads Gemini only and omits unavailable reset time", () => {
 test("Codex cutoff is strictly below 10% and does not use expired or stale windows", () => {
   const entry = (remaining, resetAt = now + hour, observedAt = now) => ({ remaining, resetAt, observedAt });
   assert.deepEqual(lowCodexWindows({ "5h": entry(10), wk: entry(9.9) }, now), ["wk 9%"]);
-  assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(4) }, now), ["5h 0%", "wk 4%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(0.5) }, now), ["5h 0%", "wk 0%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(0.5) }, now, true), ["5h 0%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(2, now), wk: entry(1, now + hour, now - 169 * hour) }, now), []);
   assert.deepEqual(lowCodexWindows({ "5h": { remaining: 3, observedAt: now - 10 * 60_000 } }, now), []);
 });
 
-test("guard preserves a blocked Pi draft and neither calls AGY nor blocks another model", async (t) => {
+test("low Codex quota prefers approved AGY delegation; only exhausted quota holds the draft", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-codex-cutoff-"));
   const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((name) => [name, process.env[name]]));
   t.after(async () => {
@@ -79,13 +80,37 @@ test("guard preserves a blocked Pi draft and neither calls AGY nor blocks anothe
     notify: (message) => { warning = message; },
   } };
   const event = { source: "interactive", text: "Review this draft." };
+  const makeTurn = (selectedTools = ["mcp__agy_partner__delegate_to_agy"]) => ({ systemPromptOptions: { selectedTools } });
+  assert.equal(await events.input(event, ctx), undefined);
+  const turn = makeTurn();
+  await events.before_agent_start(turn, ctx);
+  await events.before_agent_start(turn, ctx);
+  assert.equal(turn.systemPromptOptions.promptGuidelines.length, 1);
+  assert.match(turn.systemPromptOptions.promptGuidelines[0], /mcp__agy_partner__delegate_to_agy.*approval flow/);
+  const noTool = makeTurn([]);
+  await events.before_agent_start(noTool, ctx);
+  assert.equal(noTool.systemPromptOptions.promptGuidelines, undefined);
+  const otherProvider = { ...ctx, model: { provider: "anthropic" } };
+  const otherTurn = makeTurn();
+  await events.before_agent_start(otherTurn, otherProvider);
+  assert.equal(otherTurn.systemPromptOptions.promptGuidelines, undefined);
+
+  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 10, observedAt: at + 1, resetAt: at + hour } }));
+  const normal = makeTurn();
+  await events.before_agent_start(normal, ctx);
+  assert.equal(normal.systemPromptOptions.promptGuidelines, undefined);
+
+  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 0, observedAt: at + 2, resetAt: at + hour } }));
   assert.deepEqual(await events.input(event, ctx), { action: "handled" });
   assert.equal(draft, event.text);
-  assert.match(warning, /Codex paused \(wk 7%\).*agy/);
-  assert.equal(await events.input(event, { ...ctx, model: { provider: "anthropic" } }), undefined);
+  assert.match(warning, /Codex exhausted \(wk 0%\).*agy/);
+  assert.equal(await events.input(event, otherProvider), undefined);
   assert.equal(await events.input(event, { ...ctx, mode: "rpc" }), undefined);
   process.env.PI_ALLOW_LOW_CODEX = "1";
   assert.equal(await events.input(event, ctx), undefined);
+  const bypassed = makeTurn();
+  await events.before_agent_start(bypassed, ctx);
+  assert.equal(bypassed.systemPromptOptions.promptGuidelines, undefined);
 });
 
 test("footer caches only quotas, reloads locally, and respects offline", async () => {

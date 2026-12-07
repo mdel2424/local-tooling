@@ -8,6 +8,8 @@ const windows = ["5h", "wk"] as const;
 const slots = ["primary", "secondary"] as const;
 const providers = ["chatgpt", "agy"] as const;
 const chatgptProvider = "openai-codex"; // Pi's provider ID, not a CLI dependency.
+const agyDelegate = "mcp__agy_partner__delegate_to_agy";
+const lowCodexGuidance = `Low Codex quota: keep coordinating and replying in Pi, but use ${agyDelegate} for the substantive work on nontrivial requests. Make one scoped handoff early rather than doing the same investigation or edits locally first. Choose the role that fits, ask AGY for a concise result with files changed and checks run, and verify the outcome without redoing the work. Use the existing approval flow for AGY handoffs; if declined or unavailable, do not retry automatically. Answer simple questions directly and honor user requests to work solo.`;
 type Window = typeof windows[number];
 type Provider = typeof providers[number];
 type Quota = { remaining: number; observedAt: number; resetAt?: number };
@@ -88,10 +90,10 @@ export function quotaText(window: Window, value: Quota, now: number): string {
   return `${window} ${pct}%${value.resetAt === undefined ? "" : `/${countdown(value.resetAt - now)}`}`;
 }
 
-export function lowCodexWindows(snapshot: Snapshot, now: number) {
+export function lowCodexWindows(snapshot: Snapshot, now: number, exhaustedOnly = false) {
   return windows.flatMap((window) => {
     const value = snapshot[window];
-    if (!value || value.remaining >= 10) return [];
+    if (!value || (exhaustedOnly ? value.remaining !== 0 : value.remaining >= 10)) return [];
     const duration = (window === "5h" ? 300 : 10080) * minute;
     const age = now - value.observedAt;
     const current = age >= -minute && age <= duration &&
@@ -334,16 +336,25 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     timer = setTimeout(tick, 15_000);
     timer.unref();
   });
-  pi.on("input", async (event, ctx) => {
-    if (ctx.mode !== "tui" || event.source !== "interactive" || ctx.model?.provider !== chatgptProvider ||
-        process.env.PI_ALLOW_LOW_CODEX === "1") return;
+  const guardsCodex = (ctx: ExtensionContext) => ctx.mode === "tui" && ctx.model?.provider === chatgptProvider &&
+    process.env.PI_ALLOW_LOW_CODEX !== "1";
+  const checkCodex = async (exhaustedOnly = false) => {
     const now = Date.now();
     merge(snapshots.chatgpt, await readCache(cacheFile("chatgpt"), now));
-    const low = lowCodexWindows(snapshots.chatgpt, now);
-    if (!low.length) return;
+    return lowCodexWindows(snapshots.chatgpt, now, exhaustedOnly);
+  };
+  pi.on("input", async (event, ctx) => {
+    if (event.source !== "interactive" || !guardsCodex(ctx)) return;
+    const exhausted = await checkCodex(true);
+    if (!exhausted.length) return;
     if (!ctx.ui.getEditorText()) ctx.ui.setEditorText(event.text);
-    ctx.ui.notify(`Codex paused (${low.join(", ")}). Run agy in this workspace or switch with /model.`, "warning");
+    ctx.ui.notify(`Codex exhausted (${exhausted.join(", ")}). Run agy in this workspace or switch with /model.`, "warning");
     return { action: "handled" };
+  });
+  pi.on("before_agent_start", async ({ systemPromptOptions }, ctx) => {
+    if (!guardsCodex(ctx) || !systemPromptOptions.selectedTools.includes(agyDelegate) || !(await checkCodex()).length) return;
+    const rules = systemPromptOptions.promptGuidelines ??= [];
+    if (!rules.includes(lowCodexGuidance)) rules.push(lowCodexGuidance);
   });
   pi.on("after_provider_response", ({ headers }, ctx) => {
     if (ctx.mode === "tui" && ctx.model?.provider === chatgptProvider) update("chatgpt", chatgptHeaders(headers, Date.now()));
