@@ -50,7 +50,6 @@ test("Codex cutoff is strictly below 25% for both windows and ignores stale read
   assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(24.9) }, now), ["wk 24%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(24.9), wk: entry(25) }, now), ["5h 24%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(0.5) }, now), ["5h 0%", "wk 0%"]);
-  assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(0.5) }, now, true), ["5h 0%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(2, now), wk: entry(1, now + hour, now - 169 * hour) }, now), []);
   assert.deepEqual(lowCodexWindows({ "5h": { remaining: 3, observedAt: now - 10 * 60_000 } }, now), []);
 });
@@ -63,7 +62,7 @@ test("handoff starts at 1% weekly, not five-hour quota, and ignores expired read
   assert.equal(weeklyHandoffDue({ "5h": entry(2) }, now), false);
 });
 
-test("low Codex quota prefers approved AGY delegation; only exhausted quota holds the draft", async (t) => {
+test("low Codex quota prefers approved AGY delegation and saves private checkpoints without blocking input", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-codex-cutoff-"));
   const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((name) => [name, process.env[name]]));
   t.after(async () => {
@@ -80,8 +79,7 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   const events = {};
   const commands = {};
   const tools = {};
-  let draft = "";
-  let warning = "";
+  let notification = "";
   extension({ on: (name, callback) => { events[name] = callback; },
     registerCommand: (name, command) => { commands[name] = command; },
     registerTool: (tool) => { tools[tool.name] = tool; },
@@ -89,13 +87,10 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   }, undefined, async () => ({}));
   const ctx = { mode: "tui", model: { provider: "openai-codex" }, cwd: "/work/project",
     sessionManager: { getSessionId: () => "session/fixture" }, ui: {
-    getEditorText: () => draft,
-    setEditorText: (text) => { draft = text; },
-    notify: (message) => { warning = message; },
+    notify: (message) => { notification = message; },
   } };
-  const event = { source: "interactive", text: "Review this draft." };
   const makeTurn = (selectedTools = ["mcp__agy_partner__delegate_to_agy"]) => ({ systemPromptOptions: { selectedTools } });
-  assert.equal(await events.input(event, ctx), undefined);
+  assert.equal(events.input, undefined);
   const turn = makeTurn();
   await events.before_agent_start(turn, ctx);
   await events.before_agent_start(turn, ctx);
@@ -115,7 +110,7 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   assert.equal(normal.systemPromptOptions.promptGuidelines, undefined);
 
   await commands["agy-handoff"].handler("", ctx);
-  assert.match(warning, /No private AGY checkpoint/);
+  assert.match(notification, /No private AGY checkpoint/);
   const quotaFile = join(dir, "quota-chatgpt.json");
   await writeFile(quotaFile, JSON.stringify({ wk: { remaining: 1, observedAt: at + 2, resetAt: at + hour } }));
   const critical = makeTurn([]);
@@ -135,18 +130,11 @@ test("low Codex quota prefers approved AGY delegation; only exhausted quota hold
   assert.equal((await lstat(file)).mode & 0o777, 0o600);
   const note = await readFile(file, "utf8");
   assert.match(note, /Workspace: \/work\/project[\s\S]*Next: run the targeted test\./);
-  assert.doesNotMatch(note, /Initial implementation|Review this draft/);
+  assert.doesNotMatch(note, /Initial implementation/);
   await commands["agy-handoff"].handler("", ctx);
-  assert.ok(warning.includes(file));
+  assert.ok(notification.includes(file));
 
-  await writeFile(quotaFile, JSON.stringify({ wk: { remaining: 0, observedAt: at + 3, resetAt: at + hour } }));
-  assert.deepEqual(await events.input(event, ctx), { action: "handled" });
-  assert.equal(draft, event.text);
-  assert.match(warning, /Codex exhausted \(wk 0%\).*agy/);
-  assert.equal(await events.input(event, otherProvider), undefined);
-  assert.equal(await events.input(event, { ...ctx, mode: "rpc" }), undefined);
   process.env.PI_ALLOW_LOW_CODEX = "1";
-  assert.equal(await events.input(event, ctx), undefined);
   const bypassed = makeTurn();
   await events.before_agent_start(bypassed, ctx);
   assert.equal(bypassed.systemPromptOptions.promptGuidelines, undefined);

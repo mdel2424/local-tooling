@@ -105,10 +105,10 @@ function currentQuota(snapshot: Snapshot, window: Window, now: number): Quota | 
   return current ? value : undefined;
 }
 
-export function lowCodexWindows(snapshot: Snapshot, now: number, exhaustedOnly = false) {
+export function lowCodexWindows(snapshot: Snapshot, now: number) {
   return windows.flatMap((window) => {
     const value = currentQuota(snapshot, window, now);
-    if (!value || (exhaustedOnly ? value.remaining !== 0 : value.remaining >= lowCodexThreshold)) return [];
+    if (!value || value.remaining >= lowCodexThreshold) return [];
     return [`${window} ${Math.floor(value.remaining)}%`];
   });
 }
@@ -402,14 +402,6 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     });
     checkpointRegistered = true;
   };
-  pi.on("input", async (event, ctx) => {
-    if (event.source !== "interactive" || !guardsCodex(ctx)) return;
-    const exhausted = lowCodexWindows(snapshots.chatgpt, await refreshCodex(), true);
-    if (!exhausted.length) return;
-    if (!ctx.ui.getEditorText()) ctx.ui.setEditorText(event.text);
-    ctx.ui.notify(`Codex exhausted (${exhausted.join(", ")}). Use /agy-handoff before continuing with agy, or switch with /model.`, "warning");
-    return { action: "handled" };
-  });
   pi.on("before_agent_start", async ({ systemPromptOptions }, ctx) => {
     const now = guardsCodex(ctx) ? await refreshCodex() : undefined;
     const tools = systemPromptOptions.selectedTools;
@@ -451,7 +443,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
       const exists = await lstat(file).then((stat) => stat.isFile() && !(stat.mode & 0o077)).catch(() => false);
       ctx.ui.notify(exists
         ? `Run agy in this workspace and ask it to continue from:\n${plain(file)}`
-        : "No private AGY checkpoint for this session yet. Draft and session history are unchanged.", "info");
+        : "No private AGY checkpoint for this session yet.", "info");
     },
   });
 
