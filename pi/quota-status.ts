@@ -152,10 +152,7 @@ export function usesCodexSafeguard(ctx: Pick<ExtensionContext, "mode" | "model">
   return ctx.mode === "tui" && ctx.model?.provider === chatgptProvider && process.env.PI_ALLOW_LOW_CODEX !== "1";
 }
 
-const automaticDelegationEnabled = () => process.env.PI_AUTO_AGY_DELEGATE === "1";
-
 export async function freshLowCodexQuota(now = Date.now()): Promise<boolean> {
-  if (!automaticDelegationEnabled()) return false;
   const cached = await readCache(join(quotaRoot(), "quota-chatgpt.json"), now);
   return lowCodexWindows(cached, now, 15 * minute).length > 0;
 }
@@ -430,7 +427,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     } else if (tools.includes(checkpointTool)) {
       systemPromptOptions.selectedTools = tools.filter((tool) => tool !== checkpointTool);
     }
-    if (now !== undefined && automaticDelegationEnabled() && tools.includes(agyDelegate) && lowCodexWindows(snapshots.chatgpt, now).length) {
+    if (now !== undefined && tools.includes(agyDelegate) && lowCodexWindows(snapshots.chatgpt, now).length) {
       addRule(lowCodexGuidance);
     }
   });
