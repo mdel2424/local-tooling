@@ -1,0 +1,5 @@
+--- a/src/runtime.ts
++++ b/src/runtime.ts
+@@ -157 +157 @@
+-			onInterim: (text, seq) => editor.showInterim(seq, text),
++			// This workstation shows only the completed recording in the editor.
