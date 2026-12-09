@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -49,7 +49,7 @@ test("Pi is told to consult AGY selectively by default", () => {
   assert.match(rules[1], /Skip routine tasks/);
 });
 
-test("only the read-only consultation skips the AGY approval prompt", async () => {
+test("without qualifying quota, only the read-only consultation skips AGY approval", async () => {
   const { tool_call } = workflow();
   let confirmations = 0;
   const ctx = { hasUI: true, ui: { confirm: async () => { confirmations++; return false; } } };
@@ -60,6 +60,46 @@ test("only the read-only consultation skips the AGY approval prompt", async () =
     assert.equal(outcome.block, true);
   }
   assert.equal(confirmations, 4);
+});
+
+test("fresh low quota auto-approves only delegation in the active workspace", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-agy-approval-"));
+  const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((key) => [key, process.env[key]]));
+  t.after(async () => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.PI_ALLOW_LOW_CODEX;
+  const cwd = join(dir, "workspace");
+  await mkdir(cwd);
+  await symlink(dir, join(cwd, "outside"));
+  const now = Date.now();
+  const quota = (remaining, observedAt = now, resetAt = now + 3_600_000) => ({ remaining, observedAt, resetAt });
+  const save = async (wk) => writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk }));
+  const { tool_call: call } = workflow();
+  let prompts = 0;
+  const ctx = { mode: "tui", cwd, hasUI: true, model: { provider: "openai-codex" },
+    ui: { confirm: async () => { prompts++; return false; } } };
+  const event = { toolName: "mcp__agy_partner__delegate_to_agy", input: { cwd } };
+  await save(quota(50));
+  assert.equal(await call(event, ctx), undefined);
+  assert.equal(prompts, 0);
+  assert.equal((await workflow({ supervised: true }).tool_call(event, ctx)).block, true);
+  assert.equal((await call({ ...event, input: { cwd: join(cwd, "outside") } }, ctx)).block, true);
+  assert.equal((await call({ ...event, toolName: "mcp__agy_partner__review_diff_with_agy" }, ctx)).block, true);
+  assert.equal((await call(event, { ...ctx, model: { provider: "other" } })).block, true);
+  for (const reading of [quota(50.1), quota(45, now - 16 * 60_000), quota(45, now, now - 1)]) {
+    await save(reading);
+    assert.equal((await call(event, ctx)).block, true);
+  }
+  await save(quota(50));
+  process.env.PI_ALLOW_LOW_CODEX = "1";
+  assert.equal((await call(event, ctx)).block, true);
+  assert.equal(prompts, 8);
 });
 
 test("supervised mode and unverified annotations keep the approval gate", async () => {

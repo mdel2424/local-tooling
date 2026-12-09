@@ -1,13 +1,23 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { agyDelegate, freshLowCodexQuota, usesCodexSafeguard } from "./quota-status.ts";
 
 const readOnly = new Set(["read", "grep", "find", "ls"]);
 const agyConsult = "mcp__agy_partner__consult_agy";
 const agyGuidance = `When available, use ${agyConsult} by default if a second opinion could materially improve a nontrivial task: collaborate on a stuck diagnosis or a choice between approaches, or challenge a risky design, migration, or proposed fix. One short non-sensitive question; verify the answer yourself. Skip routine tasks and honor requests to work solo. For file-backed reviews or edits, use the agy-partner skill and approval flow.`;
 
 const presumeCwdKey = Symbol.for("local-tooling.presume-cwd-file");
+
+async function sameWorkspace(requested: unknown, cwd: string): Promise<boolean> {
+  if (typeof requested !== "string" || !isAbsolute(requested)) return false;
+  try {
+    const [target, workspace] = await Promise.all([realpath(requested), realpath(cwd)]);
+    return target === workspace;
+  } catch { return false; }
+}
 
 export default function (pi: ExtensionAPI) {
   // Keep the handoff across /resume and /reload, but don't pass it to nested agent processes.
@@ -37,6 +47,9 @@ export default function (pi: ExtensionAPI) {
     if (agy && !supervised && event.toolName === agyConsult) {
       const hints = pi.getAllTools().find((tool) => tool.name === agyConsult)?.annotations;
       if (hints?.readOnlyHint === true && hints.destructiveHint === false) return;
+    } else if (!supervised && event.toolName === agyDelegate && ctx.hasUI && usesCodexSafeguard(ctx) &&
+        await sameWorkspace(event.input.cwd, ctx.cwd) && await freshLowCodexQuota()) {
+      return;
     } else if (!agy) {
       if (!supervised) return;
       const tool = pi.getAllTools().find((item) => item.name === event.toolName);

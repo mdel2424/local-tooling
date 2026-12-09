@@ -8,13 +8,14 @@ const windows = ["5h", "wk"] as const;
 const slots = ["primary", "secondary"] as const;
 const providers = ["chatgpt", "agy"] as const;
 const chatgptProvider = "openai-codex"; // Pi's provider ID, not a CLI dependency.
-const lowCodexThreshold = 25;
+const shortDelegationThreshold = 25;
+const weeklyDelegationThreshold = 50;
 const handoffThreshold = 1;
 const checkpointTool = "agy_checkpoint";
 const checkpointLimit = 4_000;
 const checkpointGuidance = `Weekly Codex quota is at or below ${handoffThreshold}%. For substantive work, call ${checkpointTool} early, before long operations or delegating, and update it when progress matters. Keep a concise, self-contained note: workspace goal, progress and changed paths, checks run, unresolved work and the next concrete step. Include no secrets, unnecessary personal data, or transcript dumps. Keep it local; any AGY delegation still uses the existing approval flow.`;
-const agyDelegate = "mcp__agy_partner__delegate_to_agy";
-const lowCodexGuidance = `Low Codex quota: keep coordinating and replying in Pi, but use ${agyDelegate} for the substantive work on nontrivial requests. Make one scoped handoff early rather than doing the same investigation or edits locally first. Choose the role that fits, ask AGY for a concise result with files changed and checks run, and verify the outcome without redoing the work. Use the existing approval flow for AGY handoffs; if declined or unavailable, do not retry automatically. Answer simple questions directly and honor user requests to work solo.`;
+export const agyDelegate = "mcp__agy_partner__delegate_to_agy";
+const lowCodexGuidance = `Low Codex quota: keep coordinating and replying in Pi, but use ${agyDelegate} for the substantive work on nontrivial requests. Make one scoped handoff early rather than doing the same investigation or edits locally first. Choose the role that fits, ask AGY for a concise result with files changed and checks run, and verify the outcome without redoing the work. Pass the current workspace's absolute path as cwd. Respect any approval prompts; if declined or unavailable, do not retry automatically. Answer simple questions directly and honor user requests to work solo.`;
 type Window = typeof windows[number];
 type Provider = typeof providers[number];
 type Quota = { remaining: number; observedAt: number; resetAt?: number };
@@ -105,11 +106,12 @@ function currentQuota(snapshot: Snapshot, window: Window, now: number): Quota | 
   return current ? value : undefined;
 }
 
-export function lowCodexWindows(snapshot: Snapshot, now: number) {
+export function lowCodexWindows(snapshot: Snapshot, now: number, maxReadingAge = Infinity) {
   return windows.flatMap((window) => {
     const value = currentQuota(snapshot, window, now);
-    if (!value || value.remaining >= lowCodexThreshold) return [];
-    return [`${window} ${Math.floor(value.remaining)}%`];
+    if (!value || now - value.observedAt > maxReadingAge) return [];
+    const low = window === "wk" ? value.remaining <= weeklyDelegationThreshold : value.remaining < shortDelegationThreshold;
+    return low ? [`${window} ${Math.floor(value.remaining)}%`] : [];
   });
 }
 
@@ -142,6 +144,17 @@ async function readCache(file: string, now: number): Promise<Snapshot> {
     }
   } catch { /* No saved snapshot, or it was unreadable. */ }
   return result;
+}
+
+const quotaRoot = () => process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+
+export function usesCodexSafeguard(ctx: Pick<ExtensionContext, "mode" | "model">): boolean {
+  return ctx.mode === "tui" && ctx.model?.provider === chatgptProvider && process.env.PI_ALLOW_LOW_CODEX !== "1";
+}
+
+export async function freshLowCodexQuota(now = Date.now()): Promise<boolean> {
+  const cached = await readCache(join(quotaRoot(), "quota-chatgpt.json"), now);
+  return lowCodexWindows(cached, now, 15 * minute).length > 0;
 }
 
 type WidthTools = Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth">;
@@ -188,7 +201,7 @@ const plain = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, " ");
 
 export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTools> = () => import("@earendil-works/pi-tui"),
     loadCheckpointSchema = checkpointSchema) {
-  const cacheRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  const cacheRoot = quotaRoot();
   const checkpointDir = join(cacheRoot, "agy-handoffs");
   const checkpointFile = (ctx: ExtensionContext) => {
     const session = createHash("sha256").update(ctx.sessionManager.getSessionId()).digest("hex").slice(0, 24);
@@ -362,8 +375,6 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     timer = setTimeout(tick, 15_000);
     timer.unref();
   });
-  const guardsCodex = (ctx: ExtensionContext) => ctx.mode === "tui" && ctx.model?.provider === chatgptProvider &&
-    process.env.PI_ALLOW_LOW_CODEX !== "1";
   const refreshCodex = async () => {
     const now = Date.now();
     merge(snapshots.chatgpt, await readCache(cacheFile("chatgpt"), now));
@@ -382,7 +393,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
       async execute(_id, { summary }, signal, _update, ctx) {
         const text = summary.trim();
         if (!text || Buffer.byteLength(text, "utf8") > checkpointLimit) throw new Error("Checkpoint must be 1–4000 bytes.");
-        if (!guardsCodex(ctx) || !weeklyHandoffDue(snapshots.chatgpt, await refreshCodex())) {
+        if (!usesCodexSafeguard(ctx) || !weeklyHandoffDue(snapshots.chatgpt, await refreshCodex())) {
           throw new Error(`Weekly Codex quota must be at or below ${handoffThreshold}% to save a checkpoint.`);
         }
         signal?.throwIfAborted();
@@ -403,7 +414,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     checkpointRegistered = true;
   };
   pi.on("before_agent_start", async ({ systemPromptOptions }, ctx) => {
-    const now = guardsCodex(ctx) ? await refreshCodex() : undefined;
+    const now = usesCodexSafeguard(ctx) ? await refreshCodex() : undefined;
     const tools = systemPromptOptions.selectedTools;
     const addRule = (rule: string) => {
       const rules = systemPromptOptions.promptGuidelines ??= [];

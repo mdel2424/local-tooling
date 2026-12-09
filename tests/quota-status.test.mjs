@@ -45,10 +45,11 @@ test("AGY reads Gemini only and omits unavailable reset time", () => {
   assert.equal(countdown(4.5 * hour), "4h30m");
 });
 
-test("Codex cutoff is strictly below 25% for both windows and ignores stale readings", () => {
+test("Codex delegation starts at 50% weekly or below 25% five-hour and ignores stale readings", () => {
   const entry = (remaining, resetAt = now + hour, observedAt = now) => ({ remaining, resetAt, observedAt });
-  assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(24.9) }, now), ["wk 24%"]);
-  assert.deepEqual(lowCodexWindows({ "5h": entry(24.9), wk: entry(25) }, now), ["5h 24%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(50) }, now), ["wk 50%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(24.9), wk: entry(50.1) }, now), ["5h 24%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(50.1) }, now), []);
   assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(0.5) }, now), ["5h 0%", "wk 0%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(2, now), wk: entry(1, now + hour, now - 169 * hour) }, now), []);
   assert.deepEqual(lowCodexWindows({ "5h": { remaining: 3, observedAt: now - 10 * 60_000 } }, now), []);
@@ -75,7 +76,7 @@ test("low Codex quota prefers approved AGY delegation and saves private checkpoi
   process.env.PI_CODING_AGENT_DIR = dir;
   delete process.env.PI_ALLOW_LOW_CODEX;
   const at = Date.now();
-  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 24, observedAt: at, resetAt: at + hour } }));
+  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 50, observedAt: at, resetAt: at + hour } }));
   const events = {};
   const commands = {};
   const tools = {};
@@ -95,7 +96,7 @@ test("low Codex quota prefers approved AGY delegation and saves private checkpoi
   await events.before_agent_start(turn, ctx);
   await events.before_agent_start(turn, ctx);
   assert.equal(turn.systemPromptOptions.promptGuidelines.length, 1);
-  assert.match(turn.systemPromptOptions.promptGuidelines[0], /mcp__agy_partner__delegate_to_agy.*approval flow/);
+  assert.match(turn.systemPromptOptions.promptGuidelines[0], /mcp__agy_partner__delegate_to_agy.*approval prompts/);
   const noTool = makeTurn([]);
   await events.before_agent_start(noTool, ctx);
   assert.equal(noTool.systemPromptOptions.promptGuidelines, undefined);
@@ -104,7 +105,7 @@ test("low Codex quota prefers approved AGY delegation and saves private checkpoi
   await events.before_agent_start(otherTurn, otherProvider);
   assert.equal(otherTurn.systemPromptOptions.promptGuidelines, undefined);
 
-  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 25, observedAt: at + 1, resetAt: at + hour } }));
+  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 50.1, observedAt: at + 1, resetAt: at + hour } }));
   const normal = makeTurn();
   await events.before_agent_start(normal, ctx);
   assert.equal(normal.systemPromptOptions.promptGuidelines, undefined);

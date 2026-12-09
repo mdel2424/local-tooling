@@ -53,6 +53,8 @@ Install [Hex](https://github.com/anomalyco/hex/blob/dev/docs/linux.md) separatel
 
 These reports count recorded tokens; `/quota` and `agy usage` show remaining account quota and resets, not what each conversation consumed.
 
-Below 25% remaining in either the five-hour or weekly Codex quota window, GPT stays in Pi and prefers delegating substantial work to AGY through the existing approval flow. Coordination still uses Codex quota. Expired or missing readings don't trigger the safeguard. To bypass it, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.
+GPT stays in Pi and prefers delegating substantial work to AGY at **50% weekly Codex quota remaining or less**, or below **25% in the five-hour window**. Coordination still uses Codex quota. Same-workspace delegation is auto-approved with a qualifying reading from the last 15 minutes; `--supervised`, other workspaces, and other file-backed AGY tools still require approval. Expired or missing readings don't trigger the safeguard. To bypass it, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.
+
+This is AGY delegation, not a model switch. Track Pi's native Google AI Ultra provider in [#12614](https://github.com/earendil-works/pi/pull/12614).
 
 At **1% weekly remaining or less**, Pi asks GPT to save and refresh a short private checkpoint for substantive work. `/agy-handoff` shows its path without spending quota. Run `agy` in the same workspace and ask it to continue from that file. Pi doesn't send it automatically. If the limit hits before a checkpoint is written, use `/session` to find the saved Pi transcript.
