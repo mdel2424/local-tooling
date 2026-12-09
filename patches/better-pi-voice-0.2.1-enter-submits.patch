@@ -1,0 +1,91 @@
+--- a/src/runtime.ts
++++ b/src/runtime.ts
+@@ -8 +8 @@
+-import { isKeyRelease, isKeyRepeat, isKittyProtocolActive, type KeyId, matchesKey } from "@earendil-works/pi-tui";
++import { type Component, isKeyRelease, isKeyRepeat, isKittyProtocolActive, type KeyId, matchesKey } from "@earendil-works/pi-tui";
+@@ -20,0 +21 @@
++const FOCUS_WIDGET_KEY = "better-pi-voice-focus";
+@@ -115,0 +117,5 @@
++	let submitAfterStop = false;
++	let heardFinal = false;
++	let focused: () => Component | null = () => null;
++	let recordingEditor: Component | null = null;
++	const cancelSubmit = () => { submitAfterStop = false; heardFinal = false; };
+@@ -153,0 +160,4 @@
++				if (state === "arming") {
++					const target = focused();
++					recordingEditor = target && "getExpandedText" in target ? target : null;
++				}
+@@ -159,0 +170 @@
++				if (submitAfterStop) heardFinal = true;
+@@ -162,3 +173,18 @@
+-				// One submit per drained queue, so a burst of recordings lands as a
+-				// single message rather than one message per final.
+-				if (settings.submitOnStop) pi.sendUserMessage(editor.submitText());
++				const requested = submitAfterStop;
++				const ready = heardFinal;
++				cancelSubmit();
++				if (!requested) {
++					if (settings.submitOnStop) pi.sendUserMessage(editor.submitText());
++					return;
++				}
++				// Don't submit an existing draft alone if transcription was empty.
++				if (!ready) return;
++				const text = editor.submitText().trim();
++				if (!text) return;
++				ctx.ui.setEditorText("");
++				try {
++					pi.sendUserMessage(text, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
++				} catch {
++					ctx.ui.setEditorText(text);
++					ctx.ui.notify("Could not submit dictation; the draft was kept.", "warning");
++				}
+@@ -172,0 +199 @@
++				cancelSubmit();
+@@ -198,0 +226,24 @@
++	let unsubscribeEnter: (() => void) | undefined;
++	if (ctx.mode === "tui") {
++		// Check focus so Enter in a selector or approval dialog stays with that dialog.
++		ctx.ui.setWidget(FOCUS_WIDGET_KEY, (tui) => {
++			focused = () => tui.getFocusedComponent();
++			return { render: () => [], invalidate() {} };
++		}, { placement: "belowEditor" });
++		unsubscribeEnter = ctx.ui.onTerminalInput((data) => {
++			if (runtimeDisposed || !recordingEditor || focused() !== recordingEditor) return;
++			if (submitAfterStop && (matchesKey(data, "escape") || matchesKey(data, "ctrl+c"))) {
++				cancelSubmit();
++				return;
++			}
++			if (!matchesKey(data, "enter")) return;
++			const state = controller.currentState;
++			if (!submitAfterStop && state !== "recording" && state !== "arming" && state !== "processing" && state !== "queued") return;
++			if (!submitAfterStop && !isKeyRelease(data) && !isKeyRepeat(data)) {
++				submitAfterStop = true;
++				heardFinal = false;
++				controller.stop();
++			}
++			return { consume: true };
++		});
++	}
+@@ -211,0 +263 @@
++			if (submitAfterStop) return { consume: true };
+@@ -225 +277 @@
+-				if (runtimeDisposed) return;
++				if (runtimeDisposed || submitAfterStop) return;
+@@ -243 +295 @@
+-		toggle: () => controller.press(),
++		toggle: () => { if (!submitAfterStop) controller.press(); },
+@@ -245,0 +298,2 @@
++			cancelSubmit();
++			unsubscribeEnter?.();
+@@ -246,0 +301 @@
++			if (ctx.mode === "tui") ctx.ui.setWidget(FOCUS_WIDGET_KEY, undefined);
+--- a/src/controller.ts
++++ b/src/controller.ts
+@@ -224,0 +225,6 @@
++	/** Stop capture without toggling on a new recording. */
++	stop(): void {
++		if (this.active?.phase === "recording") this.finish(this.active);
++		else this.cancel();
++	}
++

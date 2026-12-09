@@ -52,14 +52,16 @@ if [ ! -e "$voice_config" ] && [ ! -L "$voice_config" ]; then
 fi
 ```
 
-Apply the pinned-package patch to hide live words until dictation stops. Reapply it if you reinstall the package:
+On a fresh install of the pinned package, apply both patches. If you already applied `final-only`, apply just `enter-submits`:
 
 ```sh
-patch --forward -p1 -d ~/.pi/agent/npm/node_modules/@sfgartland/better-pi-voice \
-  < patches/better-pi-voice-0.2.1-final-only.patch
+for change in final-only enter-submits; do
+  patch --forward -p1 -d ~/.pi/agent/npm/node_modules/@sfgartland/better-pi-voice \
+    < "patches/better-pi-voice-0.2.1-$change.patch"
+done
 ```
 
-In `~/.pi/agent/keybindings.json`, set `"app.exit": []` and `"tui.editor.deleteCharForward": ["delete", "shift+delete"]` to free **Ctrl+D**. Run `/reload`, then `/voice key` and enter a Deepgram key in the dialog, not in chat. Tap **Ctrl+D** to start and again to stop. The editor shows the transcript after you stop; `/quit` exits Pi.
+In `~/.pi/agent/keybindings.json`, set `"app.exit": []` and `"tui.editor.deleteCharForward": ["delete", "shift+delete"]` to free **Ctrl+D**. Run `/reload`, then `/voice key` and enter a Deepgram key in the dialog, not in chat. Tap **Ctrl+D** to start and again to stop for review. Live words stay hidden. Press **Enter** while dictating to stop and submit the completed prompt once. `/quit` exits Pi.
 
 Deepgram receives microphone audio when you dictate. The template disables project-derived keyterms. Keep the API key out of Git and session sync.
 
