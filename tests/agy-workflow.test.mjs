@@ -64,7 +64,7 @@ test("without qualifying quota, only the read-only consultation skips AGY approv
 
 test("fresh low quota auto-approves only delegation in the active workspace", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-agy-approval-"));
-  const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((key) => [key, process.env[key]]));
+  const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX", "PI_AUTO_AGY_DELEGATE"].map((key) => [key, process.env[key]]));
   t.after(async () => {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
@@ -74,6 +74,7 @@ test("fresh low quota auto-approves only delegation in the active workspace", as
   });
   process.env.PI_CODING_AGENT_DIR = dir;
   delete process.env.PI_ALLOW_LOW_CODEX;
+  delete process.env.PI_AUTO_AGY_DELEGATE;
   const cwd = join(dir, "workspace");
   await mkdir(cwd);
   await symlink(dir, join(cwd, "outside"));
@@ -86,8 +87,10 @@ test("fresh low quota auto-approves only delegation in the active workspace", as
     ui: { confirm: async () => { prompts++; return false; } } };
   const event = { toolName: "mcp__agy_partner__delegate_to_agy", input: { cwd } };
   await save(quota(50));
+  assert.equal((await call(event, ctx)).block, true);
+  process.env.PI_AUTO_AGY_DELEGATE = "1";
   assert.equal(await call(event, ctx), undefined);
-  assert.equal(prompts, 0);
+  assert.equal(prompts, 1);
   assert.equal((await workflow({ supervised: true }).tool_call(event, ctx)).block, true);
   assert.equal((await call({ ...event, input: { cwd: join(cwd, "outside") } }, ctx)).block, true);
   assert.equal((await call({ ...event, toolName: "mcp__agy_partner__review_diff_with_agy" }, ctx)).block, true);
@@ -99,7 +102,7 @@ test("fresh low quota auto-approves only delegation in the active workspace", as
   await save(quota(50));
   process.env.PI_ALLOW_LOW_CODEX = "1";
   assert.equal((await call(event, ctx)).block, true);
-  assert.equal(prompts, 8);
+  assert.equal(prompts, 9);
 });
 
 test("supervised mode and unverified annotations keep the approval gate", async () => {

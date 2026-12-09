@@ -1,0 +1,9 @@
+{
+  "backend": "deepgram",
+  "mode": "tap",
+  "shortcut": "ctrl+d",
+  "language": "en",
+  "deepgram": { "model": "nova-3" },
+  "keyterms": { "enabled": false, "mineSessionFiles": false },
+  "submitOnStop": false
+}

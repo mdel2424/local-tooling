@@ -65,7 +65,7 @@ test("handoff starts at 1% weekly, not five-hour quota, and ignores expired read
 
 test("low Codex quota prefers approved AGY delegation and saves private checkpoints without blocking input", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-codex-cutoff-"));
-  const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((name) => [name, process.env[name]]));
+  const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX", "PI_AUTO_AGY_DELEGATE"].map((name) => [name, process.env[name]]));
   t.after(async () => {
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[name];
@@ -75,6 +75,7 @@ test("low Codex quota prefers approved AGY delegation and saves private checkpoi
   });
   process.env.PI_CODING_AGENT_DIR = dir;
   delete process.env.PI_ALLOW_LOW_CODEX;
+  delete process.env.PI_AUTO_AGY_DELEGATE;
   const at = Date.now();
   await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({ wk: { remaining: 50, observedAt: at, resetAt: at + hour } }));
   const events = {};
@@ -92,6 +93,10 @@ test("low Codex quota prefers approved AGY delegation and saves private checkpoi
   } };
   const makeTurn = (selectedTools = ["mcp__agy_partner__delegate_to_agy"]) => ({ systemPromptOptions: { selectedTools } });
   assert.equal(events.input, undefined);
+  const manual = makeTurn();
+  await events.before_agent_start(manual, ctx);
+  assert.equal(manual.systemPromptOptions.promptGuidelines, undefined);
+  process.env.PI_AUTO_AGY_DELEGATE = "1";
   const turn = makeTurn();
   await events.before_agent_start(turn, ctx);
   await events.before_agent_start(turn, ctx);
@@ -114,6 +119,7 @@ test("low Codex quota prefers approved AGY delegation and saves private checkpoi
   assert.match(notification, /No private AGY checkpoint/);
   const quotaFile = join(dir, "quota-chatgpt.json");
   await writeFile(quotaFile, JSON.stringify({ wk: { remaining: 1, observedAt: at + 2, resetAt: at + hour } }));
+  delete process.env.PI_AUTO_AGY_DELEGATE;
   const critical = makeTurn([]);
   await events.before_agent_start(critical, ctx);
   assert.deepEqual(critical.systemPromptOptions.selectedTools, ["agy_checkpoint"]);

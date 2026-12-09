@@ -30,7 +30,11 @@ Use `/quit` on the source machine before resuming the same session on the deskto
 - The picker shows **Name · Summary · Last message · Worked on**. The highlighted entry's full summary appears below. Unnamed sessions use the working folder's name. Summaries are stored in the session and refresh in the background; set `PI_NO_SESSION_SUMMARY=1` for excerpts only.
 - `/quit` syncs when the last wrapped Pi exits. For a Kitty tab or window close, the detached worker finishes after Pi exits. If sync fails, check `.git/psync-terminal-close.log` in the sessions directory, then retry `psync push` with Pi closed.
 
-## Offline dictation
+## Dictation
+
+For the current setup, follow [Deepgram dictation](pi-workstation.md#deepgram-dictation) and test **Ctrl+D** in Pi. Add the key locally on the destination; don't copy it through session sync. Quit Hex and turn off its launch at login if you don't want both tools running.
+
+### Offline fallback
 
 Follow the [Hex setup](pi-workstation.md#offline-dictation) on the desktop. Install Hex and Parakeet Unified English locally; `psync` doesn't carry apps, models, or settings.
 
