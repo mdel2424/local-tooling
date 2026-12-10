@@ -1,0 +1,41 @@
+--- a/src/ui.ts
++++ b/src/ui.ts
+@@ -145,6 +145,2 @@
+-/**
+- * The status line. `label` names the backend and the model, so it is always
+- * obvious which one is listening — that is the first question when dictation
+- * comes back wrong.
+- */
+-export function statusText(state: VoiceState, label: string, queueDepth = 0): string | undefined {
++/** Show dictation activity only; /voice still reports the backend and model. */
++export function statusText(state: VoiceState, queueDepth = 0): string | undefined {
+@@ -155 +151 @@
+-			return `\u25cf ${label}: connecting\u2026`;
++			return "● Connecting…";
+@@ -157,3 +153 @@
+-			return queueDepth > 1
+-				? `\u25cf ${label}: listening (${String(queueDepth)} queued)`
+-				: `\u25cf ${label}: listening`;
++			return queueDepth > 1 ? `● Recording (${String(queueDepth)} queued)` : "● Recording";
+@@ -161 +154,0 @@
+-			return `transcribing with ${label}\u2026${waiting}`;
+@@ -163 +156 @@
+-			return `transcribing with ${label}\u2026${waiting}`;
++			return `Transcribing…${waiting}`;
+@@ -165 +158 @@
+-			return `${label}: paused after repeated failures`;
++			return "Dictation paused after repeated failures";
+@@ -167,3 +160 @@
+-			// Shown while idle too, so the active backend is discoverable without
+-			// starting a recording.
+-			return label;
++			return undefined;
+--- a/src/runtime.ts
++++ b/src/runtime.ts
+@@ -159 +159 @@
+-				ctx.ui.setStatus(STATUS_KEY, statusText(state, label, controller.queueDepth));
++				ctx.ui.setStatus(STATUS_KEY, statusText(state, controller.queueDepth));
+@@ -220,2 +220 @@
+-	// Show which backend and model are active before anything is recorded.
+-	ctx.ui.setStatus(STATUS_KEY, statusText("idle", label));
++	ctx.ui.setStatus(STATUS_KEY, undefined);
