@@ -28,7 +28,7 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 
 In fullscreen Pi, the top line pins the user prompt for the part of the transcript you're reading. **Page Up/Down** jump between messages; **Alt+Page Up/Down** scroll by page. **Ctrl+O** expands or collapses tool details, and clicking a finished tool row expands just that row. **Ctrl+T** toggles thinking blocks.
 
-Fresh installs use the terminal's typing cursor and leave terminal progress off. In an existing Pi, use `/settings` to turn on **Show hardware cursor** or turn off **Terminal progress**. Kitty controls the cursor's blink.
+Fresh installs use the terminal's typing cursor and leave terminal progress off. In an existing Pi, use `/settings` to turn on **Show hardware cursor** or turn off **Terminal progress**. Kitty controls the cursor's blink. In `~/.config/kitty/kitty.conf`, use `map ctrl+shift+t launch --type=tab --cwd=oldest` so new tabs inherit the foreground agent's workspace rather than an MCP helper's directory.
 
 ## `/btw` side conversations
 
