@@ -149,6 +149,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
   delete process.env.PI_NO_AGY_USAGE;
   let calls = 0;
   let redraws = 0;
+  let clock = 0;
   let footer;
   const setTitle = (title) => { terminal.title = title; };
   const terminal = { setTitle, title: "" };
@@ -174,7 +175,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
         calls++;
         return { code: 0, stdout: agyOutput(Date.now()), stderr: "do not persist" };
       },
-    }, async () => widthTools);
+    }, async () => widthTools, undefined, () => clock);
     return { events, commands };
   }
   try {
@@ -203,6 +204,30 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     events.thinking_level_select({}, context);
     assert.match(footer.render(120)[1], /gpt-test • low/);
     assert.ok(redraws >= 3);
+    assert.ok(!footer.render(120).join().includes("TPS"));
+    const sample = (start, end, output, stopReason) => {
+      const message = { role: "assistant", usage: { output }, stopReason };
+      const update = (type, delta) => events.message_update({ assistantMessageEvent: { type, delta } }, context);
+      events.message_start({ message }, context);
+      clock = start - 3000;
+      update("thinking_start");
+      clock = start;
+      update("thinking_delta", "thinking");
+      clock = end;
+      update("toolcall_delta", "{}");
+      clock = end + 4000;
+      events.message_end({ message }, context);
+    };
+    sample(10_000, 11_000, 40, "toolUse");
+    sample(50_000, 54_000, 80, "stop");
+    sample(60_000, 62_000, 100, "aborted");
+    sample(70_000, 70_050, 500, "stop");
+    sample(80_000, 81_000, 0, "stop");
+    for (const width of [120, 32]) {
+      const lines = footer.render(width);
+      assert.match(lines.join("\n"), /24\.0 TPS avg/);
+      assert.ok(lines.every((line) => line.length <= width));
+    }
     await events.session_shutdown();
     for (const provider of ["chatgpt", "agy"]) {
       const data = JSON.parse(await readFile(join(home, `quota-${provider}.json`), "utf8"));
@@ -217,6 +242,7 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     await offline.events.session_start({}, context);
     await offline.commands.quota.handler("", context);
     assert.match(footer.render(120)[1], /ChatGPT 5h 87%.*AGY 5h 88%/);
+    assert.ok(!footer.render(120).join().includes("TPS"));
     assert.equal(calls, before);
     await offline.events.session_shutdown();
     footer.dispose();

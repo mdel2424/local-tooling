@@ -1,0 +1,63 @@
+--- a/src/runtime.ts
++++ b/src/runtime.ts
+@@ -8 +8 @@
+-import { type Component, isKeyRelease, isKeyRepeat, isKittyProtocolActive, type KeyId, matchesKey } from "@earendil-works/pi-tui";
++import { type Component, isKeyRelease, isKeyRepeat, isKittyProtocolActive, type KeyId, matchesKey, visibleWidth } from "@earendil-works/pi-tui";
+@@ -21,0 +22 @@
++const DEEPGRAM_METER_EVENT = "better-pi-voice:deepgram-meter";
+@@ -30 +31 @@
+-	/** Backend and model, for status and for /voice. */
++	/** Backend and model, for /voice. */
+@@ -58,5 +59 @@
+-/**
+- * What to call the active backend, including which model it will use. Shown in
+- * the status line and by /voice, because "which one is listening?" is the first
+- * question when a transcript comes back wrong.
+- */
++/** Name the backend and model in /voice. */
+@@ -115,0 +113 @@
++	const deepgram = settings.backend === "deepgram";
+@@ -116,0 +115,28 @@
++	let widgetVisible = false;
++	const showDeepgramMeter = (levels?: readonly number[]) => {
++		if (ctx.mode !== "tui") return;
++		const render = levels === undefined ? undefined : (width: number) => {
++			const theme = ctx.ui.theme;
++			const dot = theme.fg("error", "●");
++			if (width < visibleWidth(dot)) return undefined;
++			const label = `${dot} Deepgram`;
++			if (width < visibleWidth(label)) return dot;
++			const cells = Math.min(24, width - visibleWidth(label) - 1);
++			return cells > 0 ? `${label} ${theme.fg("accent", renderLevelBar(levels, cells))}` : label;
++		};
++		const frame = { render, handled: false };
++		pi.events.emit(DEEPGRAM_METER_EVENT, frame);
++		if (render && !frame.handled) {
++			widgetVisible = true;
++			ctx.ui.setWidget(LEVEL_WIDGET_KEY, () => ({
++				render(width) {
++					const line = render(width - 1);
++					return line ? [` ${line}`] : [];
++				},
++				invalidate() {},
++			}), { placement: "aboveEditor" });
++		} else if (widgetVisible) {
++			widgetVisible = false;
++			ctx.ui.setWidget(LEVEL_WIDGET_KEY, undefined);
++		}
++	};
+@@ -159 +185,2 @@
+-				ctx.ui.setStatus(STATUS_KEY, statusText(state, controller.queueDepth));
++				ctx.ui.setStatus(STATUS_KEY, deepgram && state === "recording" ? undefined : statusText(state, controller.queueDepth));
++				if (deepgram) showDeepgramMeter(state === "recording" ? [] : undefined);
+@@ -165 +192 @@
+-				if (state === "idle" || state === "paused") ctx.ui.setWidget(LEVEL_WIDGET_KEY, undefined);
++				if (!deepgram && (state === "idle" || state === "paused")) ctx.ui.setWidget(LEVEL_WIDGET_KEY, undefined);
+@@ -192,0 +220 @@
++				if (deepgram && controller.currentState !== "recording") return;
+@@ -196 +224,2 @@
+-				ctx.ui.setWidget(LEVEL_WIDGET_KEY, [renderLevelBar(levels)], { placement: "aboveEditor" });
++				if (deepgram) showDeepgramMeter(levels);
++				else ctx.ui.setWidget(LEVEL_WIDGET_KEY, [renderLevelBar(levels)], { placement: "aboveEditor" });
+@@ -300,0 +330 @@
++			if (deepgram) showDeepgramMeter();

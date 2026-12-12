@@ -200,7 +200,7 @@ function shortenNumber(count: number): string {
 const plain = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, " ");
 
 export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTools> = () => import("@earendil-works/pi-tui"),
-    loadCheckpointSchema = checkpointSchema) {
+    loadCheckpointSchema = checkpointSchema, nowMs = () => performance.now()) {
   const cacheRoot = quotaRoot();
   const checkpointDir = join(cacheRoot, "agy-handoffs");
   const checkpointFile = (ctx: ExtensionContext) => {
@@ -216,6 +216,11 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   let agyQuery: Promise<void> | undefined;
   let agyProblem = "";
   let working = false;
+  let firstDelta: number | undefined;
+  let lastDelta: number | undefined;
+  let streamedMs = 0;
+  let streamedTokens = 0;
+  const resetStream = () => { firstDelta = lastDelta = undefined; };
   let refreshTitle = () => {};
   let redrawFooter = () => {};
   const setWorking = (active: boolean) => {
@@ -321,7 +326,9 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
           const cwdLine = plain(`${cwd}${branch ? ` (${branch})` : ""}${name ? ` • ${name}` : ""}`);
           const effort = model?.reasoning ? ` • ${ctx.thinkingLevel ?? "off"}` : "";
           const modelLine = theme.fg("dim", plain((model?.id ?? "no-model") + effort));
-          const rows = footerRows(width, left, modelLine, quotaBadges(ctx, theme, Date.now()), widths);
+          const badges = quotaBadges(ctx, theme, Date.now());
+          if (streamedMs > 0) badges.unshift(theme.fg("dim", `${(1000 * streamedTokens / streamedMs).toFixed(1)} TPS avg`));
+          const rows = footerRows(width, left, modelLine, badges, widths);
           const statuses = [...data.getExtensionStatuses().entries()].sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => text.replace(/[\r\n\t]/g, " ").trim()).filter(Boolean).join(" ");
           return [widths.truncateToWidth(theme.fg("dim", cwdLine), width), ...rows,
@@ -437,8 +444,31 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   pi.on("provider_stream_event", ({ provider, data }, ctx) => {
     if (ctx.mode === "tui" && provider === chatgptProvider) update("chatgpt", chatgptEvent(data, Date.now()));
   });
+  pi.on("message_start", ({ message }) => {
+    if (message.role === "assistant") resetStream();
+  });
+  pi.on("message_update", ({ assistantMessageEvent: event }, ctx) => {
+    if (ctx.mode !== "tui" || (event.type !== "text_delta" && event.type !== "thinking_delta" && event.type !== "toolcall_delta") || !event.delta) return;
+    lastDelta = nowMs();
+    firstDelta ??= lastDelta;
+  });
+  pi.on("message_end", ({ message }, ctx) => {
+    if (ctx.mode !== "tui" || message.role !== "assistant") return;
+    const elapsed = lastDelta === undefined || firstDelta === undefined ? 0 : lastDelta - firstDelta;
+    resetStream();
+    // Ignore buffered, near-instant bursts. Usage is provider-reported, not the number of deltas.
+    if (elapsed < 100 || (message.stopReason !== "stop" && message.stopReason !== "toolUse" && message.stopReason !== "length")) return;
+    const tokens = message.usage.output;
+    if (!Number.isFinite(tokens) || tokens <= 0) return;
+    streamedMs += elapsed;
+    streamedTokens += tokens;
+    redrawFooter();
+  });
   pi.on("agent_start", () => setWorking(true));
-  pi.on("agent_settled", () => setWorking(false));
+  pi.on("agent_settled", () => {
+    resetStream();
+    setWorking(false);
+  });
   pi.on("model_select", () => redrawFooter());
   pi.on("thinking_level_select", () => redrawFooter());
   pi.on("session_shutdown", async () => {

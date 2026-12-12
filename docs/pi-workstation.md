@@ -24,7 +24,7 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 | `presume --cwd-only` / `presume --native` | Restrict the search to this directory or use Pi's own picker |
 | `presume --archived` | Browse hidden sessions; use Ctrl+X to hide or restore in either view |
 
-[Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The terminal title is `π(working-folder)` when idle and `Π(working-folder)` while Pi is working. The Pi footer shows context and token totals, model and effort, and ChatGPT and AGY quotas when available.
+[Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The terminal title is `π(working-folder)` when idle and `Π(working-folder)` while Pi is working. The Pi footer shows context and token totals, model and effort, and ChatGPT and AGY quotas when available. **TPS avg** uses provider-reported output tokens (including reasoning) over active streaming time. It excludes the wait before the first token, tool execution, and aborted or buffered responses too short to measure. The average starts fresh when you open or reload Pi.
 
 In fullscreen Pi, the top line pins the user prompt for the part of the transcript you're reading. **Page Up/Down** jump between messages; **Alt+Page Up/Down** scroll by page. **Ctrl+O** expands or collapses tool details, and clicking a finished tool row expands just that row. **Ctrl+T** toggles thinking blocks.
 
@@ -55,13 +55,13 @@ fi
 Apply these patches in order on a fresh install. On an existing install, apply only the missing patches:
 
 ```sh
-for change in final-only enter-submits quiet-footer; do
+for change in final-only enter-submits quiet-footer prompt-meter; do
   patch --forward -p1 -d ~/.pi/agent/npm/node_modules/@sfgartland/better-pi-voice \
     < "patches/better-pi-voice-0.2.1-$change.patch"
 done
 ```
 
-In `~/.pi/agent/keybindings.json`, set `"app.exit": []` and `"tui.editor.deleteCharForward": ["delete", "shift+delete"]` to free **Ctrl+D**. Run `/reload`, then `/voice key` and enter a Deepgram key in the dialog, not in chat. Tap **Ctrl+D** to start and again to stop for review. Live words stay hidden, and the footer only shows dictation activity. Press **Enter** while dictating to stop and submit the completed prompt once. `/quit` exits Pi.
+In `~/.pi/agent/keybindings.json`, set `"app.exit": []` and `"tui.editor.deleteCharForward": ["delete", "shift+delete"]` to free **Ctrl+D**. Run `/reload`, then `/voice key` and enter a Deepgram key in the dialog, not in chat. Tap **Ctrl+D** to start and again to stop for review. Live words stay hidden. A red dot and the Deepgram level meter appear on the prompt's top border while recording (just above it if another extension owns the editor). Press **Enter** while dictating to stop and submit the completed prompt once. `/quit` exits Pi.
 
 Deepgram receives microphone audio when you dictate. The template disables project-derived keyterms. Keep the API key out of Git and session sync.
 

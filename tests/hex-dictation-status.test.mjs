@@ -25,7 +25,7 @@ test("puts the badge near the left edge or just after the working indicator with
   const label = "● Recording";
   const color = (text) => `\x1b[90m${text}\x1b[39m`;
   const strip = (text) => text.replace(/\x1b\[[\d;]*m/g, "");
-  const place = (border) => placeBadgeOnLeft(border, `\x1b[31m${label}\x1b[39m`, label.length, color);
+  const place = (border) => placeBadgeOnLeft(border, () => `\x1b[31m${label}\x1b[39m`, (text) => strip(text).length, color);
 
   const idle = place(color("─".repeat(50)));
   assert.match(strip(idle), /^── ● Recording ─/u);
@@ -40,6 +40,21 @@ test("puts the badge near the left edge or just after the working indicator with
   assert.equal(place(scroll), scroll);
   const narrow = color("─".repeat(12));
   assert.equal(place(narrow), narrow);
+});
+
+test("fits a responsive meter before the scroll indicator without disturbing it or the spinner", () => {
+  const color = (text) => text;
+  const badge = (width) => width < 10 ? "●" : "● Deepgram" + "▃".repeat(Math.min(width - 10, 24));
+  for (const run of [6, 22, 50]) {
+    const prefix = "── ⠹ Working ";
+    const suffix = " ↑ 3 more ───────────────────";
+    const border = prefix + "─".repeat(run) + suffix;
+    const result = placeBadgeOnLeft(border, badge, (text) => text.length, color);
+    assert.equal(result.length, border.length);
+    assert.ok(result.startsWith(prefix + "── ●"));
+    assert.ok(result.endsWith(suffix));
+    assert.equal(result.includes("Deepgram"), run >= 15);
+  }
 });
 
 test("renders Hex recording and transcription once, and clears when status is unavailable", async (t) => {

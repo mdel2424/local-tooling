@@ -2,6 +2,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { homedir } from "node:os";
 
 const key = "hex-dictation";
+const meterEvent = "better-pi-voice:deepgram-meter";
+type Badge = (width: number) => string | undefined;
+type MeterFrame = { render?: Badge; handled?: boolean };
 type CaptureState = "idle" | "recording" | "transcribing";
 
 function captureState(stdout: string): CaptureState | undefined {
@@ -10,13 +13,16 @@ function captureState(stdout: string): CaptureState | undefined {
   if (capture?.state === "idle" || capture?.state === "transcribing") return capture.state;
 }
 
-export function placeBadgeOnLeft(border: string, label: string, columns: number, color: (text: string) => string): string {
-  const occupied = columns + 4;
+export function placeBadgeOnLeft(border: string, badge: Badge, columns: (text: string) => number, color: (text: string) => string): string {
   const scroll = border.indexOf(" ↑ ");
   const beforeScroll = scroll < 0 ? border : border.slice(0, scroll);
-  // The native working indicator starts with two rules. Use the first long run after it.
-  return beforeScroll.replace(new RegExp(`─{${occupied + 1},}`), (rules) =>
-    color("── ") + label + color(` ${"─".repeat(rules.length - occupied)}`)) + border.slice(beforeScroll.length);
+  // Skip the native spinner's two leading rules and leave one trailing rule.
+  return beforeScroll.replace(/─{6,}/u, (rules) => {
+    const room = rules.length - 5;
+    const label = badge(room);
+    if (!label || columns(label) > room) return rules;
+    return color("── ") + label + color(` ${"─".repeat(rules.length - columns(label) - 4)}`);
+  }) + border.slice(beforeScroll.length);
 }
 
 export default function hexDictationStatus(pi: ExtensionAPI) {
@@ -31,6 +37,8 @@ export default function hexDictationStatus(pi: ExtensionAPI) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let shown: CaptureState | undefined;
     let redrawEditor: (() => void) | undefined;
+    let deepgramBadge: Badge | undefined;
+    let unsubscribeMeter: (() => void) | undefined;
     const badge = () => shown === "recording" ? ctx.ui.theme.fg("error", "● Recording")
       : shown === "transcribing" ? ctx.ui.theme.fg("muted", "Transcribing…") : undefined;
     const render = (state: CaptureState | undefined) => {
@@ -60,6 +68,8 @@ export default function hexDictationStatus(pi: ExtensionAPI) {
     stop = () => {
       controller.abort();
       clearTimeout(timer);
+      unsubscribeMeter?.();
+      deepgramBadge = undefined;
       render(undefined);
       stop = undefined;
     };
@@ -75,13 +85,22 @@ export default function hexDictationStatus(pi: ExtensionAPI) {
           class DictationEditor extends CustomEditor {
             protected renderTopBorder(width: number, hiddenLineCount: number): string {
               const border = super.renderTopBorder(width, hiddenLineCount);
-              const label = badge();
-              return label ? placeBadgeOnLeft(border, label, visibleWidth(label), this.borderColor) : border;
+              const hexLabel = badge();
+              const activeBadge = deepgramBadge ?? (hexLabel ? () => hexLabel : undefined);
+              return activeBadge ? placeBadgeOnLeft(border, activeBadge, visibleWidth, this.borderColor) : border;
             }
           }
-          ctx.ui.setEditorComponent((tui, theme, keybindings) => {
+          const factory: NonNullable<ReturnType<typeof ctx.ui.getEditorComponent>> = (tui, theme, keybindings) => {
             redrawEditor = () => tui.requestRender();
             return new DictationEditor(tui, theme, keybindings, { embedWorkingStatus: true });
+          };
+          ctx.ui.setEditorComponent(factory);
+          unsubscribeMeter = pi.events.on(meterEvent, (data) => {
+            const frame = data as MeterFrame;
+            const ownsBorder = ctx.ui.getEditorComponent() === factory;
+            deepgramBadge = ownsBorder ? frame.render : undefined;
+            frame.handled = ownsBorder;
+            redrawEditor?.();
           });
         }
       } catch { /* Keep the footer if the editor API is unavailable. */ }
