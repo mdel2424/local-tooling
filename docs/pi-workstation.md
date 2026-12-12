@@ -55,13 +55,13 @@ fi
 Apply these patches in order on a fresh install. On an existing install, apply only the missing patches:
 
 ```sh
-for change in final-only enter-submits quiet-footer prompt-meter; do
+for change in final-only enter-submits quiet-footer prompt-meter compact-meter; do
   patch --forward -p1 -d ~/.pi/agent/npm/node_modules/@sfgartland/better-pi-voice \
     < "patches/better-pi-voice-0.2.1-$change.patch"
 done
 ```
 
-In `~/.pi/agent/keybindings.json`, set `"app.exit": []` and `"tui.editor.deleteCharForward": ["delete", "shift+delete"]` to free **Ctrl+D**. Run `/reload`, then `/voice key` and enter a Deepgram key in the dialog, not in chat. Tap **Ctrl+D** to start and again to stop for review. Live words stay hidden. A red dot and the Deepgram level meter appear on the prompt's top border while recording (just above it if another extension owns the editor). Press **Enter** while dictating to stop and submit the completed prompt once. `/quit` exits Pi.
+In `~/.pi/agent/keybindings.json`, set `"app.exit": []` and `"tui.editor.deleteCharForward": ["delete", "shift+delete"]` to free **Ctrl+D**. Run `/reload`, then `/voice key` and enter a Deepgram key in the dialog, not in chat. Tap **Ctrl+D** to start and again to stop for review. Live words stay hidden. While recording, a red dot and live level meter sit together on the prompt's top border (just above it if another extension owns the editor). Press **Enter** while dictating to stop and submit the completed prompt once. `/quit` exits Pi.
 
 Deepgram receives microphone audio when you dictate. The template disables project-derived keyterms. Keep the API key out of Git and session sync.
 

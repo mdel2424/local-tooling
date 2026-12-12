@@ -44,7 +44,7 @@ test("puts the badge near the left edge or just after the working indicator with
 
 test("fits a responsive meter before the scroll indicator without disturbing it or the spinner", () => {
   const color = (text) => text;
-  const badge = (width) => width < 10 ? "●" : "● Deepgram" + "▃".repeat(Math.min(width - 10, 24));
+  const badge = (width) => width < 3 ? "●" : "● " + "▃".repeat(Math.min(width - 2, 24));
   for (const run of [6, 22, 50]) {
     const prefix = "── ⠹ Working ";
     const suffix = " ↑ 3 more ───────────────────";
@@ -53,7 +53,7 @@ test("fits a responsive meter before the scroll indicator without disturbing it 
     assert.equal(result.length, border.length);
     assert.ok(result.startsWith(prefix + "── ●"));
     assert.ok(result.endsWith(suffix));
-    assert.equal(result.includes("Deepgram"), run >= 15);
+    assert.equal(result.includes("● ▃"), run >= 8);
   }
 });
 
