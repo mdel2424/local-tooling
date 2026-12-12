@@ -159,8 +159,8 @@ export async function freshLowCodexQuota(now = Date.now()): Promise<boolean> {
 
 type WidthTools = Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth" | "wrapTextWithAnsi">;
 
-function footerRows(width: number, usage: string[], model: string[], quotas: string[], tools: WidthTools): string[] {
-  const { visibleWidth: columns, wrapTextWithAnsi: wrap } = tools;
+function footerRows(width: number, workspace: string, usage: string[], model: string[], quotas: string[], tools: WidthTools): string[] {
+  const { truncateToWidth: clip, visibleWidth: columns, wrapTextWithAnsi: wrap } = tools;
   const pack = (items: string[]) => {
     const rows: string[] = [];
     const append = (row: string) => {
@@ -179,13 +179,13 @@ function footerRows(width: number, usage: string[], model: string[], quotas: str
     return rows;
   };
   const alignRight = (right: string, left = "") => left + " ".repeat(Math.max(0, width - columns(left) - columns(right))) + right;
-  const leftRows = pack(usage);
-  const rightRows = pack(model);
-  const quotaRows = pack(quotas).map((row) => alignRight(row));
-  if (leftRows.length === 1 && rightRows.length === 1 && columns(leftRows[0]) + columns(rightRows[0]) + 2 <= width) {
-    return [alignRight(rightRows[0], leftRows[0]), ...quotaRows];
-  }
-  return [...leftRows, ...rightRows.map((row) => alignRight(row)), ...quotaRows];
+  const pair = (left: string[], right: string[]) => {
+    if (left.length === 1 && right.length === 1 && columns(left[0]) + columns(right[0]) + 2 <= width) {
+      return [alignRight(right[0], left[0])];
+    }
+    return [...left, ...right.map((row) => alignRight(row))];
+  };
+  return [...pair([clip(workspace, width)], pack(model)), ...pair(pack(usage), pack(quotas))];
 }
 
 function shortenNumber(count: number): string {
@@ -323,11 +323,10 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
           const effort = model?.reasoning ? ` • ${ctx.thinkingLevel ?? "off"}` : "";
           const modelItems = [theme.fg("dim", plain((model?.id ?? "no-model") + effort))];
           if (streamedMs > 0) modelItems.push(theme.fg("dim", `${(1000 * streamedTokens / streamedMs).toFixed(1)} TPS avg`));
-          const rows = footerRows(width, usageItems, modelItems, quotaBadges(ctx, theme, Date.now()), widths);
+          const rows = footerRows(width, theme.fg("dim", cwdLine), usageItems, modelItems, quotaBadges(ctx, theme, Date.now()), widths);
           const statuses = [...data.getExtensionStatuses().entries()].sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => text.replace(/[\r\n\t]/g, " ").trim()).filter(Boolean).join(" ");
-          return [widths.truncateToWidth(theme.fg("dim", cwdLine), width), ...rows,
-            ...(statuses ? [widths.truncateToWidth(statuses, width)] : [])];
+          return [...rows, ...(statuses ? [widths.truncateToWidth(statuses, width)] : [])];
         },
       };
     });
