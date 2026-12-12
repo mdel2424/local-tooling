@@ -157,37 +157,35 @@ export async function freshLowCodexQuota(now = Date.now()): Promise<boolean> {
   return lowCodexWindows(cached, now, 15 * minute).length > 0;
 }
 
-type WidthTools = Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth">;
+type WidthTools = Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth" | "wrapTextWithAnsi">;
 
-function footerRows(width: number, left: string, model: string, badges: string[], tools: WidthTools): string[] {
-  const { truncateToWidth: clip, visibleWidth: columns } = tools;
-  const separator = " · ";
-  const leftReserve = Math.min(12, columns(left));
-  let inline = 0;
-  let right = model;
-  for (const badge of badges) {
-    const combined = right + separator + badge;
-    if (columns(combined) + (leftReserve ? leftReserve + 2 : 0) > width) break;
-    right = combined;
-    inline += 1;
-  }
-  right = clip(right, width);
-  const leftRoom = width - columns(right) - 2;
-  const visibleLeft = leftRoom > 0 ? clip(left, leftRoom) : "";
-  const align = (line: string, prefix = "") => prefix + " ".repeat(Math.max(0, width - columns(prefix) - columns(line))) + line;
-  const lines = [align(right, visibleLeft)];
-  let overflow = "";
-  for (const badge of badges.slice(inline)) {
-    const combined = overflow ? overflow + separator + badge : badge;
-    if (overflow && columns(combined) > width) {
-      lines.push(align(clip(overflow, width)));
-      overflow = badge;
-    } else {
-      overflow = combined;
+function footerRows(width: number, usage: string[], model: string[], quotas: string[], tools: WidthTools): string[] {
+  const { visibleWidth: columns, wrapTextWithAnsi: wrap } = tools;
+  const pack = (items: string[]) => {
+    const rows: string[] = [];
+    const append = (row: string) => {
+      if (columns(row) <= width) rows.push(row);
+      else rows.push(...wrap(row, width));
+    };
+    let row = "";
+    for (const item of items) {
+      const next = row ? `${row} · ${item}` : item;
+      if (row && columns(next) > width) {
+        append(row);
+        row = item;
+      } else row = next;
     }
+    if (row) append(row);
+    return rows;
+  };
+  const alignRight = (right: string, left = "") => left + " ".repeat(Math.max(0, width - columns(left) - columns(right))) + right;
+  const leftRows = pack(usage);
+  const rightRows = pack(model);
+  const quotaRows = pack(quotas).map((row) => alignRight(row));
+  if (leftRows.length === 1 && rightRows.length === 1 && columns(leftRows[0]) + columns(rightRows[0]) + 2 <= width) {
+    return [alignRight(rightRows[0], leftRows[0]), ...quotaRows];
   }
-  if (overflow) lines.push(align(clip(overflow, width)));
-  return lines;
+  return [...leftRows, ...rightRows.map((row) => alignRight(row)), ...quotaRows];
 }
 
 function shortenNumber(count: number): string {
@@ -279,7 +277,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
       const unsubscribe = data.onBranchChange(redrawFooter);
       let lastLeaf: string | null | undefined;
       let lastModel: ExtensionContext["model"];
-      let left = "";
+      let usageItems: string[] = [];
       return {
         invalidate() { lastLeaf = undefined; },
         dispose() {
@@ -296,7 +294,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
           if (lastLeaf !== leaf || lastModel !== model) {
             lastLeaf = leaf;
             lastModel = model;
-            let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0;
+            let input = 0, output = 0, cost = 0;
             for (const entry of session.getEntries()) {
               const usage = entry.type === "message"
                 ? (entry.message.role === "assistant" || entry.message.role === "toolResult" ? entry.message.usage : undefined)
@@ -304,18 +302,16 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
               if (!usage) continue;
               input += usage.input;
               output += usage.output;
-              cacheRead += usage.cacheRead;
-              cacheWrite += usage.cacheWrite;
               cost += usage.cost.total;
             }
             const context = ctx.getContextUsage();
             const used = context?.percent;
             const limit = context?.contextWindow ?? model?.contextWindow;
-            const contextText = limit ? `${used == null ? "?" : `${used.toFixed(1)}%`}/${shortenNumber(limit)}` : "";
-            left = [contextText && theme.fg((used ?? 0) > 90 ? "error" : (used ?? 0) > 70 ? "warning" : "dim", contextText),
-              input && `↑${shortenNumber(input)}`, output && `↓${shortenNumber(output)}`,
-              cacheRead && `R${shortenNumber(cacheRead)}`, cacheWrite && `W${shortenNumber(cacheWrite)}`,
-              cost && `$${cost.toFixed(3)}`].filter(Boolean).join(" ");
+            const contextText = limit ? `Ctx ${used == null ? "?" : `${used.toFixed(1)}%`} of ${shortenNumber(limit)}` : "";
+            const tokens = [input ? `In ${shortenNumber(input)}` : "", output ? `Out ${shortenNumber(output)}` : ""]
+              .filter(Boolean).join(" · ");
+            usageItems = [contextText && theme.fg((used ?? 0) > 90 ? "error" : (used ?? 0) > 70 ? "warning" : "dim", contextText),
+              tokens, cost ? `$${cost.toFixed(3)}` : ""].filter(Boolean);
           }
 
           const fromHome = relative(homedir(), ctx.cwd);
@@ -325,10 +321,9 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
           const name = session.getSessionName();
           const cwdLine = plain(`${cwd}${branch ? ` (${branch})` : ""}${name ? ` • ${name}` : ""}`);
           const effort = model?.reasoning ? ` • ${ctx.thinkingLevel ?? "off"}` : "";
-          const modelLine = theme.fg("dim", plain((model?.id ?? "no-model") + effort));
-          const badges = quotaBadges(ctx, theme, Date.now());
-          if (streamedMs > 0) badges.unshift(theme.fg("dim", `${(1000 * streamedTokens / streamedMs).toFixed(1)} TPS avg`));
-          const rows = footerRows(width, left, modelLine, badges, widths);
+          const modelItems = [theme.fg("dim", plain((model?.id ?? "no-model") + effort))];
+          if (streamedMs > 0) modelItems.push(theme.fg("dim", `${(1000 * streamedTokens / streamedMs).toFixed(1)} TPS avg`));
+          const rows = footerRows(width, usageItems, modelItems, quotaBadges(ctx, theme, Date.now()), widths);
           const statuses = [...data.getExtensionStatuses().entries()].sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => text.replace(/[\r\n\t]/g, " ").trim()).filter(Boolean).join(" ");
           return [widths.truncateToWidth(theme.fg("dim", cwdLine), width), ...rows,

@@ -154,8 +154,12 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
   const setTitle = (title) => { terminal.title = title; };
   const terminal = { setTitle, title: "" };
   const theme = { fg: (_color, text) => text };
-  const widthTools = { visibleWidth: (text) => text.length, truncateToWidth: (text, width) => text.slice(0, width) };
-  const digits = { input: 1200, output: 90, cacheRead: 800, cacheWrite: 0, cost: { total: 0.005 } };
+  const widthTools = {
+    visibleWidth: (text) => text.length,
+    truncateToWidth: (text, width) => text.slice(0, width),
+    wrapTextWithAnsi: (text, width) => text.match(new RegExp(`.{1,${width}}(?:\\s|$)|.{1,${width}}`, "g")).map((row) => row.trim()),
+  };
+  const digits = { input: 1200, output: 90, cacheRead: 4_000_000, cacheWrite: 700, cost: { total: 0.005 } };
   const context = {
     mode: "tui", cwd: "/work/project", model: { provider: "openai-codex", id: "gpt-test", reasoning: true }, thinkingLevel: "high",
     getContextUsage: () => ({ percent: 7.5, contextWindow: 200_000 }),
@@ -165,8 +169,10 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
       getGitBranch: () => "main", onBranchChange: () => () => {}, getExtensionStatuses: () => new Map([["other", "Other status"]]),
     }); }, notify: () => {} },
   };
+  const runners = [];
   function start() {
     const events = {};
+    runners.push(events);
     const commands = {};
     extension({ on: (name, callback) => { events[name] = callback; }, registerCommand: (name, cmd) => { commands[name] = cmd; },
       exec: async (cmd, args) => {
@@ -192,13 +198,18 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     events.after_provider_response({ headers: headers(Date.now()) }, context);
     const wide = footer.render(120);
     assert.match(wide[0], /\/work\/project \(main\) • Review/);
-    assert.match(wide[1], /^7\.5%\/200k ↑1\.2k ↓90 R800 \$0\.005 .*gpt-test • high · ChatGPT 5h 87%.* · AGY 5h 88%/);
+    const usageLine = "Ctx 7.5% of 200k · In 1.2k · Out 90 · $0.005";
+    assert.ok(wide[1].startsWith(usageLine));
+    assert.match(wide[1].slice(usageLine.length), /^ +gpt-test • high$/);
     assert.equal(wide[1].length, 120);
-    assert.equal(wide[2], "Other status");
-    const narrow = footer.render(75);
-    assert.match(narrow[1], /gpt-test • high · ChatGPT 5h 87%/);
-    assert.match(narrow[2], /^ +AGY 5h 88%/);
-    assert.equal(narrow[2].length, 75);
+    assert.match(wide[2], /^ +ChatGPT 5h 87%.* · AGY 5h 88%/);
+    assert.equal(wide[3], "Other status");
+    assert.doesNotMatch(wide.join("\n"), /4\.0M|W700/);
+    const narrow = footer.render(44);
+    assert.equal(narrow[1], usageLine);
+    assert.match(narrow[2], /^ +gpt-test • high$/);
+    assert.match(narrow[3], /^ +ChatGPT 5h 87%.* wk 58%/);
+    assert.match(narrow[4], /^ +AGY 5h 88%.* wk 29%$/);
     assert.ok(footer.render(16).every((line) => line.length <= 16));
     context.thinkingLevel = "low";
     events.thinking_level_select({}, context);
@@ -223,9 +234,10 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     sample(60_000, 62_000, 100, "aborted");
     sample(70_000, 70_050, 500, "stop");
     sample(80_000, 81_000, 0, "stop");
-    for (const width of [120, 32]) {
+    for (const width of [120, 44, 32]) {
       const lines = footer.render(width);
-      assert.match(lines.join("\n"), /24\.0 TPS avg/);
+      assert.match(lines.join("\n"), /gpt-test • low · 24\.0 TPS avg/);
+      assert.match(lines.join("\n"), /In 1\.2k · Out 90/);
       assert.ok(lines.every((line) => line.length <= width));
     }
     await events.session_shutdown();
@@ -241,12 +253,13 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     const offline = start();
     await offline.events.session_start({}, context);
     await offline.commands.quota.handler("", context);
-    assert.match(footer.render(120)[1], /ChatGPT 5h 87%.*AGY 5h 88%/);
+    assert.match(footer.render(120)[2], /ChatGPT 5h 87%.*AGY 5h 88%/);
     assert.ok(!footer.render(120).join().includes("TPS"));
     assert.equal(calls, before);
     await offline.events.session_shutdown();
     footer.dispose();
   } finally {
+    await Promise.all(runners.map((events) => events.session_shutdown()));
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
