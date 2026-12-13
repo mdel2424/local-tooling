@@ -225,7 +225,9 @@ def choose(sessions, *, archived, query, notice):
     widths = table_widths(columns)
     labels = table_row(PICKER_LABELS, widths)
     action = "restore" if archived else "archive"
+    other = "active" if archived else "archived"
     prompt = "Find archived session" if archived else "Find session"
+    empty = f"No {'archived' if archived else 'active'} sessions.\n" if not sessions else ""
     # Use a predictable picker: personal fzf options may include custom output or shell bindings.
     env = {k: v for k, v in os.environ.items() if k not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}}
     return subprocess.run(
@@ -234,7 +236,7 @@ def choose(sessions, *, archived, query, notice):
          # fzf single-quotes placeholders; printf uses a fixed format string.
          "--preview=printf '%s\\n' {3}", "--preview-window=down:3:wrap", "--preview-label= Summary ",
          "--expect=ctrl-x,alt-a", "--print-query", f"--query={query}", f"--prompt={prompt} › ",
-         f"--header={notice}Enter open  ·  Ctrl+X {action}  ·  Esc cancel\n{labels}"],
+         f"--header={notice}{empty}Enter open  ·  Ctrl+X {action}  ·  Alt+A {other}  ·  Esc cancel\n{labels}"],
         input=b"".join(picker_rows(sessions, time.time(), widths)), stdout=subprocess.PIPE, env=env,
     )
 
@@ -244,15 +246,21 @@ def select_session(root, all_sessions, *, archived=False):
     query = notice = ""
     cancel = CANCELLED
     keys = {item.path: archive.session_key(item.path.name) for item in all_sessions}
-    while sessions := [item for item in all_sessions if (keys[item.path] in hidden) == archived]:
+    while all_sessions:
+        sessions = [item for item in all_sessions if (keys[item.path] in hidden) == archived]
         try:
             result = choose(sessions, archived=archived, query=query, notice=notice)
         except (OSError, subprocess.SubprocessError):
             return archive.ARCHIVED_CANCEL if notice else UNAVAILABLE
+        fields = result.stdout.split(b"\0", 3)
+        # fzf exits 1 when Alt+A is pressed with no selected row, but still prints the key.
+        if result.returncode in (0, 1) and len(fields) >= 3 and fields[1] == b"alt-a":
+            archived = not archived
+            query = os.fsdecode(fields[0])
+            continue
         if result.returncode in (1, 130, -2):
             return cancel
-        fields = result.stdout.split(b"\0", 3)
-        if result.returncode != 0 or len(fields) < 3 or fields[1] not in (b"", b"ctrl-x", b"alt-a"):
+        if result.returncode != 0 or len(fields) < 3 or fields[1] not in (b"", b"ctrl-x"):
             return archive.ARCHIVED_CANCEL if notice else UNAVAILABLE
         search, key, row = fields[:3]
         match = re.match(rb"(0|[1-9][0-9]{0,9})\t", row)

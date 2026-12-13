@@ -268,18 +268,39 @@ class PickerTests(unittest.TestCase):
             original = path.read_bytes()
             sessions = picker.list_sessions(root)
             accept = subprocess.CompletedProcess([], 0, b"\0ctrl-x\0" + b"0\tfixture\0")
-            with patch.object(picker, "choose", return_value=accept) as choose, \
+            esc = subprocess.CompletedProcess([], 130, b"")
+            with patch.object(picker, "choose", side_effect=[accept, esc, esc, accept, esc]) as choose, \
                     patch.object(picker.sys.stdout.buffer, "write") as stdout, contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(picker.select_session(root, sessions), archive.ARCHIVED_CANCEL)
-                self.assertEqual(choose.call_count, 1)
+                self.assertEqual(choose.call_count, 2)
                 self.assertEqual(picker.archive_state(root), {archive.session_key(path.name)})
                 self.assertEqual(picker.select_session(root, sessions), picker.CANCELLED)
-                self.assertEqual(choose.call_count, 1)
+                self.assertEqual(choose.call_count, 3)
                 self.assertEqual(picker.select_session(root, sessions, archived=True), archive.ARCHIVED_CANCEL)
                 self.assertEqual(picker.archive_state(root), set())
                 stdout.assert_not_called()
             self.assertTrue((root.parent / "presume-archive.sqlite3").is_file())
             self.assertEqual(path.read_bytes(), original)
+
+    def test_alt_a_switches_views_without_a_selected_row_or_changing_archive_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sessions"
+            path = root / "--project--/2026-12-04T12-00-00-123Z_hidden.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text('{"type":"session","id":"hidden","cwd":"/project"}\n')
+            hidden = picker.archive_state(root, change=(path.name, True))
+            sessions = picker.list_sessions(root)
+            empty_toggle = subprocess.CompletedProcess([], 1, b"find\0alt-a\0")
+            row_toggle = subprocess.CompletedProcess([], 0, b"\0alt-a\0" + b"0\tfixture\0")
+            esc = subprocess.CompletedProcess([], 130, b"")
+            with patch.object(picker, "choose", side_effect=[empty_toggle, row_toggle, esc]) as choose, \
+                    patch.object(picker.sys.stdout.buffer, "write") as stdout:
+                self.assertEqual(picker.select_session(root, sessions), picker.CANCELLED)
+                stdout.assert_not_called()
+            self.assertEqual([c.args[0] for c in choose.call_args_list], [[], sessions, []])
+            self.assertEqual([c.kwargs["archived"] for c in choose.call_args_list], [False, True, False])
+            self.assertEqual([c.kwargs["query"] for c in choose.call_args_list], ["", "find", ""])
+            self.assertEqual(picker.archive_state(root), hidden)
 
     def test_name_summary_last_message_and_work_time(self):
         with tempfile.TemporaryDirectory() as tmp:
