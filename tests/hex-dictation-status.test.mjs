@@ -57,10 +57,11 @@ test("fits a responsive meter before the scroll indicator without disturbing it 
   }
 });
 
-test("an inline meter joins the border with no blank padding", () => {
+test("the compact meter has exactly one space on either side", () => {
   const border = "─".repeat(100);
-  const result = placeBadgeOnLeft(border, () => "● ▃▅▂·", (text) => text.length, (text) => text, "");
-  assert.equal(result, "──● ▃▅▂·" + "─".repeat(92));
+  const meter = "● ▃▅▂·";
+  const result = placeBadgeOnLeft(border, () => meter, (text) => text.length, (text) => text);
+  assert.equal(result, `── ${meter} ` + "─".repeat(100 - meter.length - 4));
 });
 
 test("renders Hex recording and transcription once, and clears when status is unavailable", async (t) => {

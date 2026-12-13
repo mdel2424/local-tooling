@@ -13,19 +13,16 @@ function captureState(stdout: string): CaptureState | undefined {
   if (capture?.state === "idle" || capture?.state === "transcribing") return capture.state;
 }
 
-export function placeBadgeOnLeft(border: string, badge: Badge, columns: (text: string) => number,
-    color: (text: string) => string, padding: " " | "" = " "): string {
+export function placeBadgeOnLeft(border: string, badge: Badge, columns: (text: string) => number, color: (text: string) => string): string {
   const scroll = border.indexOf(" ↑ ");
   const beforeScroll = scroll < 0 ? border : border.slice(0, scroll);
-  const inset = 2 + 2 * padding.length;
-  // Leave two rules before the badge and one after it.
-  return beforeScroll.replace(/─{4,}/u, (rules) => {
-    const room = rules.length - inset - 1;
-    if (room < 1) return rules;
+  // One space on each side, with at least one trailing rule.
+  return beforeScroll.replace(/─{6,}/u, (rules) => {
+    const room = rules.length - 5;
     const label = badge(room);
     const used = label ? columns(label) : 0;
     if (!label || used > room) return rules;
-    return color(`──${padding}`) + label + color(padding + "─".repeat(rules.length - used - inset));
+    return color("── ") + label + color(` ${"─".repeat(rules.length - used - 4)}`);
   }) + border.slice(beforeScroll.length);
 }
 
@@ -91,7 +88,7 @@ export default function hexDictationStatus(pi: ExtensionAPI) {
               const border = super.renderTopBorder(width, hiddenLineCount);
               const hexLabel = badge();
               const activeBadge = deepgramBadge ?? (hexLabel ? () => hexLabel : undefined);
-              return activeBadge ? placeBadgeOnLeft(border, activeBadge, visibleWidth, this.borderColor, deepgramBadge ? "" : " ") : border;
+              return activeBadge ? placeBadgeOnLeft(border, activeBadge, visibleWidth, this.borderColor) : border;
             }
           }
           const factory: NonNullable<ReturnType<typeof ctx.ui.getEditorComponent>> = (tui, theme, keybindings) => {
