@@ -270,6 +270,7 @@ class PickerTests(unittest.TestCase):
             accept = subprocess.CompletedProcess([], 0, b"\0ctrl-x\0" + b"0\tfixture\0")
             esc = subprocess.CompletedProcess([], 130, b"")
             with patch.object(picker, "choose", side_effect=[accept, esc, esc, accept, esc]) as choose, \
+                    patch.object(picker, "codex_sessions", return_value=[]), \
                     patch.object(picker.sys.stdout.buffer, "write") as stdout, contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(picker.select_session(root, sessions), archive.ARCHIVED_CANCEL)
                 self.assertEqual(choose.call_count, 2)
@@ -294,6 +295,7 @@ class PickerTests(unittest.TestCase):
             row_toggle = subprocess.CompletedProcess([], 0, b"\0alt-a\0" + b"0\tfixture\0")
             esc = subprocess.CompletedProcess([], 130, b"")
             with patch.object(picker, "choose", side_effect=[empty_toggle, row_toggle, esc]) as choose, \
+                    patch.object(picker, "codex_sessions", return_value=[]), \
                     patch.object(picker.sys.stdout.buffer, "write") as stdout:
                 self.assertEqual(picker.select_session(root, sessions), picker.CANCELLED)
                 stdout.assert_not_called()
@@ -341,6 +343,30 @@ class PickerTests(unittest.TestCase):
                 for forbidden in (b"Tool logs", b"Do not copy", b"Private commentary", b"Private instructions"):
                     self.assertNotIn(forbidden, payload)
                 self.assertEqual(old.read_bytes(), original)
+                self.assertEqual(picker.codex_archive.import_local(), {"copied": 3, "unchanged": 0, "skipped": 0})
+                self.assertEqual(picker.codex_archive.import_local(), {"copied": 0, "unchanged": 3, "skipped": 0})
+                saved = picker.codex_archive.vault() / "git" / old.name
+                self.assertEqual(saved.read_bytes(), original)
+                self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+                old.unlink()  # A checkout may drop a rollout after the first import.
+                self.assertEqual([row.path for row in picker.codex_sessions("/archived")], [saved])
+
+                root = home / "pi"
+                pi_file = root / "--project--/2026-12-03T12-00-00-123Z_hidden.jsonl"
+                pi_file.parent.mkdir(parents=True)
+                pi_file.write_text('{"type":"session","id":"hidden","cwd":"/archived","timestamp":"2026-12-03T12:00:00Z"}\n')
+                hidden = picker.archive_state(root, change=(pi_file.name, True))
+                pi_rows = picker.list_sessions(root)
+                restore = subprocess.CompletedProcess([], 0, b"\0ctrl-x\0" + b"0\tfixture\0")
+                with patch.object(picker, "choose", side_effect=[restore, result]) as choose, \
+                        patch.object(picker.sys.stdout.buffer, "write") as stdout:
+                    self.assertEqual(picker.select_session(root, pi_rows, archived=True, current="/archived"), 0)
+                shown = choose.call_args.args[0]
+                self.assertEqual([row.path for row in shown], [saved, pi_file])
+                columns = list(picker.picker_rows(shown, 0, picker.table_widths(100), mixed=True))
+                self.assertIn(b"[Codex]", columns[0]); self.assertIn(b"[Pi]", columns[1])
+                self.assertEqual(picker.archive_state(root), hidden)
+                self.assertTrue(stdout.call_args.args[0].startswith(picker.CODEX_DRAFT))
 
     def test_name_summary_last_message_and_work_time(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -19,6 +19,7 @@ import tempfile
 import time
 
 import pi_session_archive as archive
+import pi_codex_archive as codex_archive
 from pi_session_picker import CODEX_DRAFT
 
 ARCHIVE_DEST = f"refs/heads/{archive.BRANCH}"
@@ -103,6 +104,38 @@ def private_url(repo):
     if info.get("visibility") != "private" or info.get("full_name", "").casefold() != repo.casefold():
         raise SyncError("The exact repository must exist and be private on GitHub.")
     return f"https://github.com/{info['full_name']}.git"
+
+
+def update_codex_archive(pi_root, *, pull):
+    vault = codex_archive.vault()
+    if vault.resolve().is_relative_to(pi_root.resolve()):
+        raise SyncError("Keep the Codex archive outside the Pi transcript repository.")
+    if pull:
+        checkout = codex_archive.checkout().resolve()
+        if checkout.is_relative_to(pi_root.resolve()):
+            raise SyncError("The Codex checkout must be separate from Pi sessions.")
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+        def git(*args, display=False):
+            result = subprocess.run(["git", "-C", str(checkout), *args], env=env, timeout=180, text=True,
+                                    stdout=None if display else subprocess.PIPE, stderr=None if display else subprocess.PIPE)
+            if result.returncode:
+                raise SyncError(f"Could not run `git {args[0]}` in the Codex checkout.")
+            return (result.stdout or "").strip()
+
+        if not checkout.is_dir() or Path(git("rev-parse", "--show-toplevel")).resolve() != checkout:
+            raise SyncError("Set PRESUME_CODEX_DIR to the root of your checked-out Codex backup repository.")
+        if git("branch", "--show-current") != "main" or git("status", "--porcelain"):
+            raise SyncError("Codex pull needs a clean checkout on main; local changes were left untouched.")
+        origin = git("remote", "get-url", "origin")
+        match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w-]+/[\w.-]+?)(?:\.git)?", origin, re.ASCII)
+        if not match:
+            raise SyncError("The Codex checkout needs a GitHub origin so its privacy can be verified.")
+        private_url(match[1])
+        report("Pulling the separate Codex backup (fast-forward only)...")
+        git("pull", "--ff-only", "--no-rebase", "--no-autostash", "origin", "main", display=True)
+    counts = codex_archive.import_local()
+    report(f"Codex archive: {counts['copied']} copied, {counts['unchanged']} unchanged, {counts['skipped']} changed during copy/skipped. {vault}")
 
 
 class Sync:
@@ -603,6 +636,8 @@ def main():
     commands.add_parser("init", help="Link the default Pi sessions directory to an existing private GitHub repo").add_argument("repo")
     commands.add_parser("status", help="Show local status (no network)")
     commands.add_parser("archive-sync", help="Sync archive flags only, without opening or modifying transcripts")
+    commands.add_parser("codex-archive", help="Snapshot local Codex sessions outside the Pi sync repository")
+    commands.add_parser("codex-pull", help="Fast-forward the private Codex checkout, then refresh local snapshots")
     commands.add_parser("pull", help="Fetch and fast-forward only").add_argument(
         "--stash", action="store_true", help="Stash local transcript changes before fast-forwarding")
     commands.add_parser("push", help="Commit new/changed sessions and push").add_argument("message", nargs="?")
@@ -627,6 +662,8 @@ def main():
             sync.setup(args.repo)
         elif args.action == "archive-sync":
             sync.sync_archive_remote()
+        elif args.action in {"codex-archive", "codex-pull"}:
+            update_codex_archive(sync.root, pull=args.action == "codex-pull")
         elif args.action in LAUNCH_COMMANDS:
             binary = pi_binary()
             picker = args.action == "presume"

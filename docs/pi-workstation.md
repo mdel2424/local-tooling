@@ -22,7 +22,7 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 | `pi -c` | Continue the latest session in the current directory |
 | `presume` | Search across projects by session name, summary, or last message |
 | `presume --cwd-only` / `presume --native` | Restrict the search to this directory or use Pi's own picker |
-| `presume --archived` | Open hidden Pi sessions directly; Alt+A toggles the view |
+| `presume --archived` | Open archived Pi and Codex sessions together; Alt+A toggles the view |
 | `presume --codex` | Browse Codex history; Alt+C opens it from the picker |
 
 [Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The terminal title is `π(working-folder)` when idle and `Π(working-folder)` while Pi is working.

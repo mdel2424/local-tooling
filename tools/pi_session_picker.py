@@ -15,12 +15,12 @@ import time
 import unicodedata
 
 import pi_session_archive as archive
+import pi_codex_archive as codex_archive
 
 MAX_LINE = 1024 * 1024
 CANCELLED = 1
 UNAVAILABLE = 2
 CODEX_DRAFT = b"codex-draft\0"
-ROLLOUT_ID = re.compile(r"([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})\.jsonl$")
 COLUMN_GAP = "  "
 SUMMARY_TYPE = "workspace-summary"
 PICKER_LABELS = ("SESSION", "SUMMARY", "LAST MESSAGE", "WORKED ON")
@@ -35,6 +35,7 @@ class Session:
     summary: str
     last_message: str
     worked_at: float
+    codex: bool = False
 
 
 def plain(text):
@@ -187,27 +188,22 @@ def list_sessions(root, current=None):
 
 
 def codex_sessions(current=None):
-    home = Path.home()
-    codex = Path(os.environ.get("CODEX_HOME") or home / ".codex").expanduser()
-    backup = Path(os.environ.get("PRESUME_CODEX_DIR") or home / "dev/codex-sessions").expanduser()
     titles = {}
-    try:
-        with (codex / "session_index.jsonl").open("rb") as index:
-            for raw in records(index):
-                row = read_object(raw)
-                if isinstance(key := row.get("id"), str):
-                    titles[key.lower()] = (short_title(row.get("thread_name")), timestamp(row.get("updated_at")))
-    except OSError:
-        pass
+    for root in (codex_archive.vault(), codex_archive.codex_home()):
+        try:
+            with (root / "session_index.jsonl").open("rb") as index:
+                for raw in records(index):
+                    row = read_object(raw)
+                    if isinstance(key := row.get("id"), str):
+                        titles[key.lower()] = (short_title(row.get("thread_name")), timestamp(row.get("updated_at")))
+        except OSError:
+            pass
     sessions = {}
-    for folder, source in ((codex / "sessions", "Local"), (codex / "archived_sessions", "Codex archive"),
-                           (backup, "Git checkout"), (codex / "sessions.bak", "Local backup"),
-                           (home / "Codex Archive Sessions", "Local backup")):
-        for path in folder.rglob("rollout-*.jsonl"):
-            match = ROLLOUT_ID.search(path.name)
-            if not match or path.is_symlink() or not path.is_file() or ".git" in path.relative_to(folder).parts:
-                continue
-            key = match[1].lower()
+    sources = codex_archive.sources()
+    locations = [(folder, source) for _, folder, source in sources]
+    locations.extend((codex_archive.vault() / name, f"Saved · {source}") for name, _, source in sources)
+    for folder, source in locations:
+        for path, key in codex_archive.rollout_files(folder):
             if key in sessions:
                 continue
             try:
@@ -224,7 +220,7 @@ def codex_sessions(current=None):
                 name, last_used = titles.get(key, ("", 0))
                 sessions[key] = Session(path, cwd, name or short_title(Path(cwd).name) or key[:8],
                                         f"{source} · {key[:8]}", short_title(cwd),
-                                        last_used or timestamp(data.get("timestamp")))
+                                        last_used or timestamp(data.get("timestamp")), codex=True)
             except OSError:
                 continue
     return sorted(sessions.values(), key=lambda session: (-session.worked_at, session.name.casefold()))
@@ -303,12 +299,15 @@ def table_row(values, widths, *, style=False):
     return COLUMN_GAP.join(cells)
 
 
-def picker_rows(sessions, now, widths):
+def picker_rows(sessions, now, widths, *, mixed=False):
     for index, session in enumerate(sessions):
         ago = relative_age(session.worked_at, now) if session.worked_at else "—"
         summary = session.summary or "—"
-        row = table_row((session.name, summary, session.last_message or "—", ago), widths, style=True)
-        yield f"{index}\t{row}\t{summary}\0".encode("utf-8")
+        kind = "Codex" if session.codex else "Pi"
+        name = f"[{kind}] {session.name}" if mixed else session.name
+        row = table_row((name, summary, session.last_message or "—", ago), widths, style=True)
+        preview = f"Enter: draft a Pi handoff · {summary}" if session.codex else summary
+        yield f"{index}\t{row}\t{preview}\0".encode("utf-8")
 
 
 def choose(sessions, *, archived, query, notice, codex=False):
@@ -317,14 +316,17 @@ def choose(sessions, *, archived, query, notice, codex=False):
     except OSError:
         columns = 80
     widths = table_widths(columns)
-    labels = table_row(("CODEX SESSION", "SOURCE", "WORKSPACE", "WORKED ON") if codex else PICKER_LABELS, widths)
-    action = "restore" if archived else "archive"
-    other = "active" if archived else "archived"
-    prompt = "Find Codex session" if codex else "Find archived session" if archived else "Find session"
+    labels = table_row(("CODEX SESSION", "SOURCE", "WORKSPACE", "WORKED ON") if codex else (
+        ("ARCHIVE", "SUMMARY / SOURCE", "LAST MESSAGE / CWD", "WORKED ON") if archived else PICKER_LABELS), widths)
     kind = "Codex" if codex else "archived" if archived else "active"
+    prompt = "Find session" if kind == "active" else f"Find {kind} session"
     empty = f"No {kind} sessions.\n" if not sessions else ""
-    keys = "Enter draft  ·  Alt+C back  ·  Alt+A Pi archive  ·  Esc cancel" if codex else (
-        f"Enter open  ·  Ctrl+X {action}  ·  Alt+A {other}  ·  Alt+C Codex  ·  Esc cancel")
+    if codex:
+        keys = "Enter draft  ·  Alt+C back  ·  Alt+A archive  ·  Esc cancel"
+    elif archived:
+        keys = "Enter resume Pi / draft Codex  ·  Ctrl+X restore Pi  ·  Alt+A active  ·  Alt+C Codex"
+    else:
+        keys = "Enter open  ·  Ctrl+X archive  ·  Alt+A archive view  ·  Alt+C Codex  ·  Esc cancel"
     # Use a predictable picker: personal fzf options may include custom output or shell bindings.
     env = {k: v for k, v in os.environ.items() if k not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}}
     return subprocess.run(
@@ -334,7 +336,7 @@ def choose(sessions, *, archived, query, notice, codex=False):
          "--preview=printf '%s\\n' {3}", "--preview-window=down:3:wrap", "--preview-label= Summary ",
          "--expect=alt-a,alt-c" if codex else "--expect=ctrl-x,alt-a,alt-c",
          "--print-query", f"--query={query}", f"--prompt={prompt} › ", f"--header={notice}{empty}{keys}\n{labels}"],
-        input=b"".join(picker_rows(sessions, time.time(), widths)), stdout=subprocess.PIPE, env=env,
+        input=b"".join(picker_rows(sessions, time.time(), widths, mixed=archived and not codex)), stdout=subprocess.PIPE, env=env,
     )
 
 
@@ -344,14 +346,20 @@ def select_session(root, all_sessions, *, archived=False, codex=False, current=N
     cancel = CANCELLED
     keys = {item.path: archive.session_key(item.path.name) for item in all_sessions}
     catalog = None
-    while all_sessions or codex or catalog is not None:
-        if codex and catalog is None:
+    while True:
+        if (archived or codex) and catalog is None:
             catalog = codex_sessions(current)
-        sessions = catalog if codex else [item for item in all_sessions if (keys[item.path] in hidden) == archived]
+        pi_rows = [item for item in all_sessions if (keys[item.path] in hidden) == archived]
+        if codex:
+            sessions = catalog or []
+        elif archived:
+            sessions = sorted([*pi_rows, *(catalog or [])], key=lambda item: (-item.worked_at, item.name.casefold()))
+        else:
+            sessions = pi_rows
         try:
             result = choose(sessions, archived=archived, query=query, notice=notice, codex=codex)
         except (OSError, subprocess.SubprocessError):
-            return archive.ARCHIVED_CANCEL if notice else UNAVAILABLE
+            return cancel if cancel == archive.ARCHIVED_CANCEL else UNAVAILABLE
         fields = result.stdout.split(b"\0", 3)
         # fzf exits 1 for a view shortcut with no selected row, but still prints the key.
         if result.returncode in (0, 1) and len(fields) >= 3:
@@ -367,25 +375,23 @@ def select_session(root, all_sessions, *, archived=False, codex=False, current=N
         if result.returncode in (1, 130, -2):
             return cancel
         if result.returncode != 0 or len(fields) < 3 or fields[1] not in (b"", b"ctrl-x"):
-            return archive.ARCHIVED_CANCEL if notice else UNAVAILABLE
+            return cancel if cancel == archive.ARCHIVED_CANCEL else UNAVAILABLE
         search, key, row = fields[:3]
         match = re.match(rb"(0|[1-9][0-9]{0,9})\t", row)
         if not match or (index := int(match[1])) >= len(sessions):
             return cancel
         selected = sessions[index]
         if not key:
-            sys.stdout.buffer.write(CODEX_DRAFT + codex_draft(selected) if codex else os.fsencode(selected.path))
-            return archive.ARCHIVED_OPEN if notice else 0
-        if codex:
-            return cancel
+            sys.stdout.buffer.write(CODEX_DRAFT + codex_draft(selected) if selected.codex else os.fsencode(selected.path))
+            return archive.ARCHIVED_OPEN if cancel == archive.ARCHIVED_CANCEL else 0
+        if selected.codex:
+            notice = "Codex rows are read-only.\n"
+            query = os.fsdecode(search)
+            continue
         hidden = archive_state(root, change=(selected.path.name, not archived))
         cancel = archive.ARCHIVED_CANCEL
         notice = "Restored. " if archived else "Archived. "
         query = os.fsdecode(search)
-    kind = "archived" if archived else "visible"
-    hint = " Use `presume --archived` to restore hidden sessions." if not archived and hidden else ""
-    print(f"psync: {notice}No {kind} Pi sessions found.{hint}", file=sys.stderr)
-    return cancel
 
 
 def main():
