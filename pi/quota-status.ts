@@ -10,7 +10,8 @@ const providers = ["chatgpt", "agy"] as const;
 const chatgptProvider = "openai-codex"; // Pi's provider ID, not a CLI dependency.
 const shortDelegationThreshold = 25;
 const shortAgyFirstThreshold = 7;
-const weeklyDelegationThreshold = 50;
+const weeklyDelegationThreshold = 25;
+const weeklyConfirmationThreshold = 15;
 const handoffThreshold = 1;
 const checkpointTool = "agy_checkpoint";
 const checkpointLimit = 4_000;
@@ -113,7 +114,7 @@ export function lowCodexWindows(snapshot: Snapshot, now: number, maxReadingAge =
   return windows.flatMap((window) => {
     const value = currentQuota(snapshot, window, now);
     if (!value || now - value.observedAt > maxReadingAge) return [];
-    const low = window === "wk" ? value.remaining <= weeklyDelegationThreshold : value.remaining < shortDelegationThreshold;
+    const low = value.remaining < (window === "wk" ? weeklyDelegationThreshold : shortDelegationThreshold);
     return low ? [`${window} ${Math.floor(value.remaining)}%`] : [];
   });
 }
@@ -218,6 +219,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   let agyProblem = "";
   let working = false;
   let handedOff = false;
+  let lastQuotaWarning = "";
   let localQuotaApproval: Promise<boolean> | undefined;
   let firstDelta: number | undefined;
   let lastDelta: number | undefined;
@@ -331,7 +333,10 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
           const rows = footerRows(width, theme.fg("dim", cwdLine), usageItems, modelItems, quotaBadges(ctx, theme, Date.now()), widths);
           const statuses = [...data.getExtensionStatuses().entries()].sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => text.replace(/[\r\n\t]/g, " ").trim()).filter(Boolean).join(" ");
-          return [...rows, ...(statuses ? [widths.truncateToWidth(statuses, width)] : [])];
+          const low = usesCodexSafeguard(ctx) ? lowCodexWindows(snapshots.chatgpt, Date.now()) : [];
+          const warning = low.length ? theme.fg("warning", `Low Codex: ${low.join(" · ")} · AGY for larger tasks`) : "";
+          return [...rows, ...(warning ? [widths.truncateToWidth(warning, width)] : []),
+            ...(statuses ? [widths.truncateToWidth(statuses, width)] : [])];
         },
       };
     });
@@ -383,7 +388,12 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   });
   const refreshCodex = async () => {
     const now = Date.now();
-    merge(snapshots.chatgpt, await readCache(cacheFile("chatgpt"), now));
+    const cached = await readCache(cacheFile("chatgpt"), now);
+    for (const window of windows) {
+      if ((cached[window]?.observedAt ?? 0) > (snapshots.chatgpt[window]?.observedAt ?? 0)) {
+        snapshots.chatgpt[window] = cached[window];
+      }
+    }
     return now;
   };
   let checkpointRegistered = false;
@@ -441,12 +451,18 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     return {
       low: lowCodexWindows(snapshots.chatgpt, now),
       agyFirst: (currentQuota(snapshots.chatgpt, "5h", now)?.remaining ?? 100) < shortAgyFirstThreshold,
+      confirmLocal: (currentQuota(snapshots.chatgpt, "wk", now)?.remaining ?? 100) < weeklyConfirmationThreshold,
     };
   };
   pi.on("context_with_system", async ({ messages }, ctx) => {
     const [head, ...rest] = messages;
     if (!usesCodexSafeguard(ctx) || handedOff || head?.role !== "system") return;
-    const { low, agyFirst } = await currentLow();
+    const { low, agyFirst, confirmLocal } = await currentLow();
+    const tier = low.map((reading) => reading.split(" ")[0]).join("+") + (confirmLocal ? ":confirm" : agyFirst ? ":first" : "");
+    if (tier !== lastQuotaWarning) {
+      lastQuotaWarning = tier;
+      if (low.length) ctx.ui.notify?.(`Low Codex quota: ${low.join(", ")} remaining. ${confirmLocal ? "Local work may require confirmation." : "Large tasks go to AGY; local tools won’t prompt."}`, "warning");
+    }
     if (!low.length) return;
     const guidance = pi.getActiveTools().includes(agyDelegate) ? (agyFirst ? agyFirstGuidance : lowCodexGuidance)
       : `Antigravity delegation is unavailable. For ${agyFirst ? "any work requiring tools or investigation" : "substantial work"}, tell the user and suggest enabling the AGY bridge or switching models instead of spending the remaining Codex quota.`;
@@ -458,8 +474,8 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   pi.on("tool_call", async ({ toolName }, ctx) => {
     if (!usesCodexSafeguard(ctx) || handedOff || pi.getFlag("supervised") || toolName === checkpointTool ||
         toolName.startsWith("mcp__agy_partner__")) return;
-    const { low, agyFirst } = await currentLow();
-    if (!low.length) return;
+    const { low, agyFirst, confirmLocal } = await currentLow();
+    if (!confirmLocal) return;
     localQuotaApproval ??= ctx.hasUI
       ? ctx.ui.confirm(agyFirst ? "Skip AGY and use the remaining Codex quota for local tools?" : "Spend Codex quota on local tools for this prompt?",
         `Remaining: ${low.join(", ")}. Decline to keep local tools blocked and prefer AGY.`, { signal: ctx.signal })

@@ -81,7 +81,7 @@ For an offline fallback, install [Hex](https://github.com/anomalyco/hex/blob/dev
 
 These reports count recorded tokens; `/quota` and `agy usage` show remaining account quota and resets, not what each conversation consumed.
 
-GPT stays in Pi and prefers delegating substantial work to AGY at **50% weekly Codex quota remaining or less**, or below **25% in the five-hour window**. Pi rechecks between model requests. Below **7% in the five-hour window**, it attempts AGY first for smaller tasks too, unless it's a quick direct answer or you ask to work solo. If Codex tries to run local tools before handing off, Pi asks before spending more quota on local work. Pi auto-approves same-workspace delegations when the quota reading is no more than 15 minutes old. `--supervised`, other workspaces, and other file-backed AGY tools still require approval. To bypass the quota safeguards, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.
+Below **25% remaining in either Codex window**, Pi shows a footer warning and prefers AGY for larger tasks. Pi rechecks between model requests. Below **7% in the five-hour window**, it prefers AGY for smaller tasks too. The quota guard asks about local work only below **15% weekly**, once per prompt before a successful handoff. Pi auto-approves same-workspace delegations when the quota reading is no more than 15 minutes old. `--supervised`, other workspaces, and other file-backed AGY tools still require approval. To bypass the quota safeguards, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.
 
 Pi 1.9.0 shipped native Gemini sign-in for [Google AI Ultra](https://github.com/earendil-works/pi/pull/12614), not Google AI Pro. An AI Studio key uses the separate Gemini API allowance.
 

@@ -45,11 +45,11 @@ test("AGY reads Gemini only and omits unavailable reset time", () => {
   assert.equal(countdown(4.5 * hour), "4h30m");
 });
 
-test("Codex delegation starts at 50% weekly or below 25% five-hour and ignores stale readings", () => {
+test("Codex warns below 25% in either window and ignores stale readings", () => {
   const entry = (remaining, resetAt = now + hour, observedAt = now) => ({ remaining, resetAt, observedAt });
-  assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(50) }, now), ["wk 50%"]);
-  assert.deepEqual(lowCodexWindows({ "5h": entry(24.9), wk: entry(50.1) }, now), ["5h 24%"]);
-  assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(50.1) }, now), []);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(24.9) }, now), ["wk 24%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(24.9), wk: entry(80) }, now), ["5h 24%"]);
+  assert.deepEqual(lowCodexWindows({ "5h": entry(25), wk: entry(25) }, now), []);
   assert.deepEqual(lowCodexWindows({ "5h": entry(0), wk: entry(0.5) }, now), ["5h 0%", "wk 0%"]);
   assert.deepEqual(lowCodexWindows({ "5h": entry(2, now), wk: entry(1, now + hour, now - 169 * hour) }, now), []);
   assert.deepEqual(lowCodexWindows({ "5h": { remaining: 3, observedAt: now - 10 * 60_000 } }, now), []);
@@ -151,6 +151,7 @@ test("the five-hour guard checks before the first request and again mid-run", as
   let supervised = false;
   let approved = false;
   let confirmations = 0;
+  const warnings = [];
   extension({ on: (name, fn) => { events[name] = fn; }, registerCommand() {},
     getActiveTools: () => active, getFlag: () => supervised });
   t.after(async () => {
@@ -162,7 +163,10 @@ test("the five-hour guard checks before the first request and again mid-run", as
     await rm(dir, { recursive: true, force: true });
   });
   const ctx = { mode: "tui", hasUI: true, model: { provider: "openai-codex", id: "gpt-6.2-astra" },
-    ui: { confirm: async (title) => { assert.match(title, /Spend Codex quota/); confirmations++; return approved; } } };
+    ui: {
+      confirm: async (title) => { assert.match(title, /Spend Codex quota/); confirmations++; return approved; },
+      notify: (message, level) => { assert.equal(level, "warning"); warnings.push(message); },
+    } };
   const start = () => events.before_agent_start({ systemPromptOptions: { selectedTools: [...active] } }, ctx);
   const messages = [{ role: "system", content: "Existing instructions" }, { role: "user", content: "Fixture" }];
   const context = (c = ctx) => events.context_with_system({ messages }, c);
@@ -175,8 +179,8 @@ test("the five-hour guard checks before the first request and again mid-run", as
   await start();
   // No provider response for this prompt has arrived yet.
   assert.match((await context()).messages[0].content, /5h 20% remaining.*delegate_to_agy/);
-  const report5h = (used) => events.after_provider_response({ headers: { ...headers(Date.now()),
-    "x-codex-primary-used-percent": String(used), "x-codex-secondary-used-percent": "10" } }, ctx);
+  const report5h = (used, weeklyUsed = 20) => events.after_provider_response({ headers: { ...headers(Date.now()),
+    "x-codex-primary-used-percent": String(used), "x-codex-secondary-used-percent": String(weeklyUsed) } }, ctx);
   report5h(75);
   assert.equal(await context(), undefined);
   assert.equal(await call("bash"), undefined);
@@ -184,6 +188,8 @@ test("the five-hour guard checks before the first request and again mid-run", as
   assert.doesNotMatch((await context()).messages[0].content, /AGY-first mode/);
   report5h(93.5);
   assert.match((await context()).messages[0].content, /AGY-first mode.*delegate_to_agy.*even if it looks small/);
+  assert.equal(await call("bash"), undefined); // 80% weekly, even with under 7% of the short window.
+  assert.equal(confirmations, 0);
   report5h(76);
   assert.match((await context()).messages[0].content, /5h 24% remaining.*delegate_to_agy/);
   assert.equal(messages[0].content, "Existing instructions");
@@ -193,7 +199,19 @@ test("the five-hour guard checks before the first request and again mid-run", as
   assert.equal(await context({ ...ctx, model: { provider: "another-provider" } }), undefined);
   assert.equal(await call(delegate), undefined);
   assert.equal(await call("agy_checkpoint"), undefined);
+  const warned = warnings.length;
+  await context();
+  assert.equal(warnings.length, warned);
+  assert.match(warnings.at(-1), /5h 24%.*won’t prompt/);
+  report5h(20, 80);
+  assert.match((await context()).messages[0].content, /wk 20% remaining.*delegate_to_agy/);
+  assert.equal(await call("bash"), undefined);
+  report5h(20, 85);
+  assert.equal(await call("bash"), undefined); // Exactly 15% is still warning-only.
   assert.equal(confirmations, 0);
+  report5h(20, 86);
+  assert.match((await context()).messages[0].content, /wk 14% remaining.*delegate_to_agy/);
+  assert.match(warnings.at(-1), /may require confirmation/);
   const blocked = await Promise.all([call("bash"), call("edit")]);
   assert.ok(blocked.every((r) => r.block));
   assert.equal(confirmations, 1);
@@ -330,6 +348,9 @@ test("footer caches only quotas, reloads locally, and respects offline", async (
     assert.match(footer.render(120)[1], /ChatGPT 5h 87%.*AGY 5h 88%/);
     assert.ok(!footer.render(120).join().includes("TPS"));
     assert.equal(calls, before);
+    offline.events.after_provider_response({ headers: { ...headers(Date.now()),
+      "x-codex-primary-used-percent": "80", "x-codex-secondary-used-percent": "20" } }, context);
+    assert.ok(footer.render(120).includes("Low Codex: 5h 20% · AGY for larger tasks"));
     await offline.events.session_shutdown();
     footer.dispose();
   } finally {

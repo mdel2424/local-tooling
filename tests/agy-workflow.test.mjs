@@ -85,18 +85,18 @@ test("fresh low quota auto-approves only delegation in the active workspace", as
   const ctx = { mode: "tui", cwd, hasUI: true, model: { provider: "openai-codex" },
     ui: { confirm: async () => { prompts++; return false; } } };
   const event = { toolName: "mcp__agy_partner__delegate_to_agy", input: { cwd } };
-  await save(quota(50));
+  await save(quota(24));
   assert.equal(await call(event, ctx), undefined);
   assert.equal(prompts, 0);
   assert.equal((await workflow({ supervised: true }).tool_call(event, ctx)).block, true);
   assert.equal((await call({ ...event, input: { cwd: join(cwd, "outside") } }, ctx)).block, true);
   assert.equal((await call({ ...event, toolName: "mcp__agy_partner__review_diff_with_agy" }, ctx)).block, true);
   assert.equal((await call(event, { ...ctx, model: { provider: "other" } })).block, true);
-  for (const reading of [quota(50.1), quota(45, now - 16 * 60_000), quota(45, now, now - 1)]) {
+  for (const reading of [quota(25), quota(24, now - 16 * 60_000), quota(24, now, now - 1)]) {
     await save(reading);
     assert.equal((await call(event, ctx)).block, true);
   }
-  await save(quota(50));
+  await save(quota(24));
   process.env.PI_ALLOW_LOW_CODEX = "1";
   assert.equal((await call(event, ctx)).block, true);
   assert.equal(prompts, 8);
