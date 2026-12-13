@@ -140,7 +140,7 @@ test("critical weekly Codex quota saves private checkpoints without blocking inp
   assert.equal(bypassed.systemPromptOptions.promptGuidelines, undefined);
 });
 
-test("a five-hour drop mid-run prefers AGY and requires approval for local work", async (t) => {
+test("the five-hour guard checks before the first request and again mid-run", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-agy-midrun-"));
   const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((key) => [key, process.env[key]]));
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -167,7 +167,14 @@ test("a five-hour drop mid-run prefers AGY and requires approval for local work"
   const messages = [{ role: "system", content: "Existing instructions" }, { role: "user", content: "Fixture" }];
   const context = (c = ctx) => events.context_with_system({ messages }, c);
   const call = (toolName, c = ctx) => events.tool_call({ toolName }, c);
+  const prior = Date.now() - 1000;
+  await writeFile(join(dir, "quota-chatgpt.json"), JSON.stringify({
+    "5h": { remaining: 20, observedAt: prior, resetAt: prior + hour },
+    wk: { remaining: 90, observedAt: prior, resetAt: prior + 24 * hour },
+  }));
   await start();
+  // No provider response for this prompt has arrived yet.
+  assert.match((await context()).messages[0].content, /5h 20% remaining.*delegate_to_agy/);
   const reading = headers(Date.now());
   events.after_provider_response({ headers: { ...reading, "x-codex-primary-used-percent": "75", "x-codex-secondary-used-percent": "10" } }, ctx);
   assert.equal(await context(), undefined);
