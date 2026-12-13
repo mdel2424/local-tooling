@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { closeSync, fstatSync, openSync, writeFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,16 +8,19 @@ import extension from "../pi/pi-workflow.ts";
 
 const consult = "mcp__agy_partner__consult_agy";
 
-function workflow({ supervised = false, annotations = { readOnlyHint: true, destructiveHint: false } } = {}) {
+function workflow({ supervised = false, annotations = { readOnlyHint: true, destructiveHint: false }, sendUserMessage = async () => {} } = {}) {
   const events = {};
   extension({
     on: (name, handle) => { events[name] = handle; },
     registerFlag: () => {},
     getFlag: () => supervised,
     getAllTools: () => [{ name: consult, annotations }],
+    sendUserMessage,
   });
   return events;
 }
+
+const nextTick = () => new Promise((resolve) => setTimeout(resolve, 10));
 
 test("the presume handoff follows the active workspace through reloads and switches", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-cwd-test-"));
@@ -106,4 +110,136 @@ test("supervised mode and unverified annotations keep the approval gate", async 
   const event = { toolName: consult, input: { question: "What would you test?" } };
   assert.equal((await workflow({ supervised: true }).tool_call(event, { hasUI: false })).block, true);
   assert.equal((await workflow({ annotations: {} }).tool_call(event, { hasUI: false })).block, true);
+});
+
+test("Codex handoff submits once on fresh TUI startup via private FD and ignores reloads", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-codex-handoff-"));
+  const file = join(dir, "handoff.txt");
+  const text = "I’m continuing an archived Codex session in Pi.\n\nEarlier goal:\n> Fix tests\n\nBriefly summarize where this work left off.";
+  writeFileSync(file, text, { mode: 0o600 });
+  const fd = openSync(file, "r");
+  const previous = process.env.PSYNC_CODEX_HANDOFF_FD;
+  t.after(async () => {
+    try { closeSync(fd); } catch { /* Closed by extension. */ }
+    if (previous === undefined) delete process.env.PSYNC_CODEX_HANDOFF_FD;
+    else process.env.PSYNC_CODEX_HANDOFF_FD = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  process.env.PSYNC_CODEX_HANDOFF_FD = String(fd);
+  const sent = [];
+  const editor = [];
+  const notices = [];
+  const events = workflow({ sendUserMessage: async (content, opts) => { sent.push({ content, opts }); } });
+
+  // Env var is cleared and FD is closed immediately during extension startup.
+  assert.equal(process.env.PSYNC_CODEX_HANDOFF_FD, undefined);
+  assert.throws(() => fstatSync(fd), { code: "EBADF" });
+
+  // A brand-new session may already hold a session_info entry from session-summary.ts.
+  const ctx = {
+    mode: "tui",
+    isIdle: () => true,
+    sessionManager: { getEntries: () => [{ type: "session_info", name: "workspace" }] },
+    ui: { setEditorText: (v) => editor.push(v), notify: (msg, level) => notices.push({ msg, level }) },
+  };
+  events.session_start({ type: "session_start", reason: "startup" }, ctx);
+  events.session_start({ type: "session_start", reason: "startup" }, ctx);
+  await nextTick();
+  assert.deepEqual(sent, [{ content: text, opts: { expandPromptTemplates: false } }]);
+  assert.deepEqual(editor, []);
+  assert.deepEqual(notices, []);
+
+  // Subsequent session_start events or /reload never re-submit.
+  events.session_start({ type: "session_start", reason: "resume" }, ctx);
+  const reloaded = workflow({ sendUserMessage: async (content, opts) => { sent.push({ content, opts }); } });
+  reloaded.session_start?.({ type: "session_start", reason: "reload" }, ctx);
+  await nextTick();
+  assert.equal(sent.length, 1);
+});
+
+test("Codex handoff blocks non-startup, non-TUI, existing sessions, shutdown, and unsafe FDs", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-codex-guards-"));
+  const previous = process.env.PSYNC_CODEX_HANDOFF_FD;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PSYNC_CODEX_HANDOFF_FD;
+    else process.env.PSYNC_CODEX_HANDOFF_FD = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const makeFd = async (name, body, mode = 0o600) => {
+    const path = join(dir, name);
+    await writeFile(path, body, { mode });
+    await chmod(path, mode);
+    return openSync(path, "r");
+  };
+
+  // Native Pi startup (no env var) registers no session_start handoff handler and sends nothing.
+  delete process.env.PSYNC_CODEX_HANDOFF_FD;
+  const nativeSent = [];
+  const nativeEvents = workflow({ sendUserMessage: async (c) => nativeSent.push(c) });
+  assert.equal(nativeEvents.session_start, undefined);
+  assert.deepEqual(nativeSent, []);
+
+  // World-readable, empty, and NUL-containing FDs are rejected.
+  for (const [name, body, mode] of [["public", "handoff", 0o644], ["empty", "", 0o600], ["nul", "hi\0there", 0o600]]) {
+    const fd = await makeFd(name, body, mode);
+    process.env.PSYNC_CODEX_HANDOFF_FD = String(fd);
+    const events = workflow({ sendUserMessage: async (c) => nativeSent.push(c) });
+    assert.equal(events.session_start, undefined);
+    assert.throws(() => fstatSync(fd), { code: "EBADF" });
+  }
+
+  // Non-startup reason, non-TUI mode, existing conversation history, and immediate shutdown do not send.
+  const cases = [
+    { event: { reason: "resume" }, ctx: { mode: "tui", isIdle: () => true, sessionManager: { getEntries: () => [] } } },
+    { event: { reason: "startup" }, ctx: { mode: "print", isIdle: () => true, sessionManager: { getEntries: () => [] } } },
+    { event: { reason: "startup" }, ctx: { mode: "tui", isIdle: () => true, sessionManager: { getEntries: () => [{ type: "message" }] } } },
+    { event: { reason: "startup" }, ctx: { mode: "tui", isIdle: () => true, sessionManager: { getEntries: () => [] } }, shutdown: true },
+  ];
+  for (const [index, spec] of cases.entries()) {
+    const fd = await makeFd(`case-${index}`, "Valid handoff text");
+    process.env.PSYNC_CODEX_HANDOFF_FD = String(fd);
+    const sent = [];
+    const editor = [];
+    const events = workflow({ sendUserMessage: async (c) => sent.push(c) });
+    const ctx = { ...spec.ctx, ui: { setEditorText: (v) => editor.push(v), notify: () => {} } };
+    events.session_start(spec.event, ctx);
+    if (spec.shutdown) events.session_shutdown({ reason: "quit" }, ctx);
+    await nextTick();
+    assert.deepEqual(sent, []);
+    assert.deepEqual(editor, []);
+  }
+});
+
+test("Codex handoff falls back to the editor with a warning if submission fails or agent is busy", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-codex-fallback-"));
+  const previous = process.env.PSYNC_CODEX_HANDOFF_FD;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PSYNC_CODEX_HANDOFF_FD;
+    else process.env.PSYNC_CODEX_HANDOFF_FD = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  for (const [name, idle, sendUserMessage] of [
+    ["reject", true, async () => { throw new Error("offline"); }],
+    ["busy", false, async () => { assert.fail("should not submit while busy"); }],
+  ]) {
+    const path = join(dir, name);
+    await writeFile(path, `Fallback ${name}`, { mode: 0o600 });
+    process.env.PSYNC_CODEX_HANDOFF_FD = String(openSync(path, "r"));
+    const editor = [];
+    const notices = [];
+    const events = workflow({ sendUserMessage });
+    events.session_start({ reason: "startup" }, {
+      mode: "tui",
+      isIdle: () => idle,
+      sessionManager: { getEntries: () => [] },
+      ui: { setEditorText: (v) => editor.push(v), notify: (msg, level) => notices.push({ msg, level }) },
+    });
+    await nextTick();
+    assert.deepEqual(editor, [`Fallback ${name}`]);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].level, "warning");
+  }
 });

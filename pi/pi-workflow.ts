@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { agyDelegate, freshLowCodexQuota, usesCodexSafeguard } from "./quota-status.ts";
 
 const readOnly = new Set(["read", "grep", "find", "ls"]);
@@ -10,6 +10,7 @@ const agyConsult = "mcp__agy_partner__consult_agy";
 const agyGuidance = `When available, use ${agyConsult} by default if a second opinion could materially improve a nontrivial task: collaborate on a stuck diagnosis or a choice between approaches, or challenge a risky design, migration, or proposed fix. One short non-sensitive question; verify the answer yourself. Skip routine tasks and honor requests to work solo. For file-backed reviews or edits, use the agy-partner skill and approval flow.`;
 
 const presumeCwdKey = Symbol.for("local-tooling.presume-cwd-file");
+const maxCodexHandoffBytes = 16_384;
 
 async function sameWorkspace(requested: unknown, cwd: string): Promise<boolean> {
   if (typeof requested !== "string" || !isAbsolute(requested)) return false;
@@ -19,26 +20,74 @@ async function sameWorkspace(requested: unknown, cwd: string): Promise<boolean> 
   } catch { return false; }
 }
 
-function takeCodexDraft(): string | undefined {
-  const value = process.env.PSYNC_CODEX_DRAFT_FD;
-  delete process.env.PSYNC_CODEX_DRAFT_FD;
+function takeCodexHandoff(): string | undefined {
+  const value = process.env.PSYNC_CODEX_HANDOFF_FD;
+  delete process.env.PSYNC_CODEX_HANDOFF_FD;
   if (!value || !/^\d{1,6}$/.test(value) || Number(value) < 3) return;
   const fd = Number(value);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 || stat.size > 16_384) return;
-    return readFileSync(fd, "utf8");
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 ||
+        stat.size <= 0 || stat.size > maxCodexHandoffBytes) return;
+    const text = readFileSync(fd, "utf8");
+    if (!text.trim() || text.includes("\0")) return;
+    return text;
   } catch { return; }
   finally { try { closeSync(fd); } catch { /* Already closed. */ } }
 }
 
+function hasConversationHistory(ctx: ExtensionContext): boolean {
+  const entries = ctx.sessionManager?.getEntries?.();
+  return Array.isArray(entries) && entries.some(
+    (entry) => entry.type === "message" || entry.type === "compaction" || entry.type === "branch_summary",
+  );
+}
+
 export default function (pi: ExtensionAPI) {
-  let draft = takeCodexDraft();
-  if (draft) pi.on("session_start", (_event, ctx) => {
-    const text = draft;
-    draft = undefined;
-    if (text && ctx.mode === "tui") ctx.ui.setEditorText(text);
-  });
+  let pendingHandoff = takeCodexHandoff();
+  let handoffTimer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const clearPendingHandoff = () => {
+    pendingHandoff = undefined;
+    if (handoffTimer !== undefined) {
+      clearTimeout(handoffTimer);
+      handoffTimer = undefined;
+    }
+  };
+  const fallbackToEditor = (ctx: ExtensionContext, text: string) => {
+    if (closed) return;
+    ctx.ui.setEditorText(text);
+    ctx.ui.notify?.("Could not submit the Codex handoff automatically; it is ready in the editor.", "warning");
+  };
+  const submitPendingHandoff = (ctx: ExtensionContext) => {
+    const text = pendingHandoff;
+    clearPendingHandoff();
+    if (closed || !text || ctx.mode !== "tui" || hasConversationHistory(ctx)) return;
+    if (ctx.isIdle && !ctx.isIdle()) {
+      fallbackToEditor(ctx, text);
+      return;
+    }
+    try {
+      void Promise.resolve(pi.sendUserMessage(text, { expandPromptTemplates: false })).catch(() => {
+        fallbackToEditor(ctx, text);
+      });
+    } catch {
+      fallbackToEditor(ctx, text);
+    }
+  };
+  if (pendingHandoff) {
+    pi.on("session_start", (event, ctx) => {
+      if (!pendingHandoff) return;
+      if (ctx.mode !== "tui" || (event?.reason !== undefined && event.reason !== "startup") || hasConversationHistory(ctx)) {
+        clearPendingHandoff();
+        return;
+      }
+      if (handoffTimer !== undefined) return;
+      // Defer to the next turn so synchronous session_start setup settles before the first message submits.
+      handoffTimer = setTimeout(() => submitPendingHandoff(ctx), 0);
+      handoffTimer.unref?.();
+    });
+  }
   // Keep the handoff across /resume and /reload, but don't pass it to nested agent processes.
   const runtime = globalThis as typeof globalThis & { [presumeCwdKey]?: string };
   if (process.env.PSYNC_PRESUME_CWD_FILE) {
@@ -104,7 +153,9 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("agent_settled", release);
   pi.on("session_shutdown", ({ reason }, ctx) => {
+    closed = true;
     release();
+    clearPendingHandoff();
     const path = runtime[presumeCwdKey];
     if (!path || reason !== "quit" || ctx.mode !== "tui") return;
     delete runtime[presumeCwdKey];

@@ -57,10 +57,19 @@ esac
 exec "$REAL_GIT" "$@"
 ''')
         self.executable("raw-pi", '''#!/usr/bin/env python3
-import json, os, signal, sys, time
+import json, os, signal, stat, sys, time
 from pathlib import Path
 root = Path(os.environ['TEST_ROOT'])
 (root / 'argv').write_text(json.dumps([os.getcwd(), *sys.argv[1:]]))
+handoff_env = os.environ.get('PSYNC_CODEX_HANDOFF_FD')
+if handoff_env is not None:
+    fd = int(handoff_env)
+    info = os.fstat(fd)
+    with os.fdopen(fd, 'rb') as stream:
+        text = stream.read().decode('utf-8')
+    (root / 'handoff').write_text(json.dumps({
+        'fd': fd, 'mode': stat.S_IMODE(info.st_mode), 'uid': info.st_uid, 'text': text,
+    }))
 if '--version' in sys.argv or '--mode' in sys.argv:
     sys.exit(0)
 path = Path(os.environ['PI_CODING_AGENT_DIR'], 'sessions', os.environ['TEST_PATH'])
@@ -237,12 +246,76 @@ finish()
         selected.parent.mkdir()
         selected.write_text(json.dumps(dict(type="session", version=3, id="selected", cwd=str(self.root))) + "\n")
         self.executable("fzf", "#!/bin/sh\nprintf '\\0\\0%s\\tselected\\0' 0\n")
+        self.env["PSYNC_CODEX_HANDOFF_FD"] = "999"
         self.assertEqual(self.run_terminal("presume", "--cwd-only"), 0)
         self.assertEqual(json.loads((self.root / "argv").read_text()),
                          [str(self.root), "--session", str(selected)])
+        self.assertFalse((self.root / "handoff").exists())
         self.assertIn("psync: No remote updates.", self.terminal_output)
         self.assertIn("psync: Pushed session updates.", self.terminal_output)
         self.assertIn('"flushed"', self.remote_content())
+
+    def test_presume_codex_passes_handoff_via_private_fd_not_argv_and_bulk_is_offline(self):
+        sid = "99999999-9999-9999-9999-999999999999"
+        rollout_dir = self.root / ".codex/sessions"
+        rollout_dir.mkdir(parents=True)
+        rollout = rollout_dir / f"rollout-2026-12-04T12-00-00-{sid}.jsonl"
+        rollout.write_text("".join(json.dumps(row) + "\n" for row in (
+            {"timestamp": "2026-12-04T12:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/codex-proj"}},
+            {"timestamp": "2026-12-04T12:00:01Z", "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Finish the Codex handoff flow."}],
+            }},
+            {"timestamp": "2026-12-04T12:00:02Z", "type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "Parser and tests are ready."}],
+            }},
+        )))
+        env = {**self.env, "CODEX_HOME": "", "PRESUME_CODEX_DIR": ""}
+        # Bulk generation is strictly offline and does not invoke Pi.
+        (self.root / "offline").touch()
+        first = self.run_cli("psync", "codex-handoffs", env=env)
+        self.assertIn("1 written, 0 unchanged (0 no-text), 0 skipped", first.stderr)
+        second = self.run_cli("psync", "codex-handoffs", env=env)
+        self.assertIn("0 written, 1 unchanged (0 no-text), 0 skipped", second.stderr)
+        forced = self.run_cli("psync", "codex-handoffs", "--force", env=env)
+        self.assertIn("1 written, 0 unchanged (0 no-text), 0 skipped", forced.stderr)
+        self.assertFalse((self.root / "argv").exists())
+        (self.root / "offline").unlink()
+
+        # Remove the cached artifact to verify selection-time generation too.
+        cache_file = self.root / f".local/share/presume/codex-handoffs/{sid}.json"
+        self.assertEqual(cache_file.stat().st_mode & 0o777, 0o600)
+        cache_file.unlink()
+
+        # Cancelling in Codex view (inside a real PTY) never launches Pi or writes a handoff.
+        self.executable("fzf", "#!/bin/sh\nexit 130\n")
+        self.env.update(CODEX_HOME="", PRESUME_CODEX_DIR="")
+        pid, master = pty.fork()
+        if not pid:
+            os.chdir(self.root)
+            os.execve(self.bin / "presume", ["presume", "--codex"], self.env)
+        try:
+            _, status = self.await_true(lambda: (r := os.waitpid(pid, os.WNOHANG))[0] and r)
+        finally:
+            os.close(master)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertFalse((self.root / "argv").exists())
+        self.assertFalse(cache_file.exists())
+
+        # Explicit Codex row selection launches Pi with private FD only, never in argv;
+        # keeps --offline while dropping unrelated positional arguments.
+        self.executable("fzf", "#!/bin/sh\nprintf '\\0\\0%s\\tcodex\\0' 0\n")
+        self.assertEqual(self.run_terminal("presume", "--codex", "--offline", "--", "unexpected prompt"), 0)
+        self.assertEqual(json.loads((self.root / "argv").read_text()), [str(self.root), "--offline"])
+        handoff = json.loads((self.root / "handoff").read_text())
+        self.assertGreaterEqual(handoff["fd"], 3)
+        self.assertEqual(handoff["mode"] & 0o077, 0)
+        self.assertEqual(handoff["uid"], os.getuid())
+        self.assertIn("Finish the Codex handoff flow.", handoff["text"])
+        self.assertIn("Parser and tests are ready.", handoff["text"])
+        self.assertIn("Do not run tools or edit files yet.", handoff["text"])
+        self.assertTrue(cache_file.is_file())
+        self.assertEqual(cache_file.stat().st_mode & 0o777, 0o600)
 
     def test_failed_exit_push_is_logged_and_recoverable(self):
         marker = self.root / "offline"

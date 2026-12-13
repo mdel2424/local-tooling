@@ -304,7 +304,7 @@ class PickerTests(unittest.TestCase):
             self.assertEqual([c.kwargs["query"] for c in choose.call_args_list], ["", "find", ""])
             self.assertEqual(picker.archive_state(root), hidden)
 
-    def test_codex_view_deduplicates_backups_and_outputs_only_a_draft_on_selection(self):
+    def test_codex_view_deduplicates_backups_and_caches_handoff_on_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             local = home / ".codex/sessions"
@@ -321,7 +321,8 @@ class PickerTests(unittest.TestCase):
                     content=[dict(type="input_text" if role == "user" else "output_text", text=text)]))
             rollout(local, "11111111-1111-1111-1111-111111111111", "/local")
             rollout(backup, "11111111-1111-1111-1111-111111111111", "/duplicate")
-            old = rollout(backup, "22222222-2222-2222-2222-222222222222", "/archived", [
+            old_id = "22222222-2222-2222-2222-222222222222"
+            old = rollout(backup, old_id, "/archived", [
                 message("user", "<environment_context>Do not copy</environment_context>"),
                 message("user", "Original task"), message("assistant", "Private commentary", "commentary"),
                 message("developer", "Private instructions"), message("assistant", "Tests passed", "final_answer"),
@@ -333,15 +334,25 @@ class PickerTests(unittest.TestCase):
                 self.assertEqual({row.cwd for row in rows}, {"/local", "/archived"})
                 archive_only = picker.codex_sessions("/archived")
                 self.assertEqual([row.path for row in archive_only], [old])
+                self.assertFalse(archive_only[0].cached)
                 result = subprocess.CompletedProcess([], 0, b"\0\0" + b"0\tfixture\0")
                 with patch.object(picker, "choose", return_value=result), patch.object(picker.sys.stdout.buffer, "write") as stdout:
                     self.assertEqual(picker.select_session(home / "pi", [], codex=True, current="/archived"), 0)
                 payload = stdout.call_args.args[0]
-                self.assertTrue(payload.startswith(picker.CODEX_DRAFT))
-                for expected in (b"Original task", b"Tests passed", b"Next request"):
+                self.assertTrue(payload.startswith(picker.CODEX_HANDOFF))
+                for expected in (b"Original task", b"Tests passed", b"Next request", b"Do not run tools or edit files yet."):
                     self.assertIn(expected, payload)
-                for forbidden in (b"Tool logs", b"Do not copy", b"Private commentary", b"Private instructions"):
+                for forbidden in (b"Tool logs", b"Do not copy", b"Private commentary", b"Private instructions", b"What I want to do next: "):
                     self.assertNotIn(forbidden, payload)
+                # Selection generated and cached the missing private handoff outside Pi's repo.
+                handoff_file = picker.codex_archive.handoff_path(old_id)
+                self.assertTrue(handoff_file.is_file())
+                self.assertEqual(handoff_file.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(handoff_file.parent.stat().st_mode & 0o777, 0o700)
+                cached_rows = picker.codex_sessions("/archived")
+                self.assertTrue(cached_rows[0].cached)
+                self.assertEqual(cached_rows[0].summary, "Original task")
+                self.assertEqual(cached_rows[0].last_message, "Next request")
                 self.assertEqual(old.read_bytes(), original)
                 self.assertEqual(picker.codex_archive.import_local(), {"copied": 3, "unchanged": 0, "skipped": 0})
                 self.assertEqual(picker.codex_archive.import_local(), {"copied": 0, "unchanged": 3, "skipped": 0})
@@ -365,8 +376,243 @@ class PickerTests(unittest.TestCase):
                 self.assertEqual([row.path for row in shown], [saved, pi_file])
                 columns = list(picker.picker_rows(shown, 0, picker.table_widths(100), mixed=True))
                 self.assertIn(b"[Codex]", columns[0]); self.assertIn(b"[Pi]", columns[1])
+                self.assertIn(b"Enter: send Pi handoff", columns[0])
                 self.assertEqual(picker.archive_state(root), hidden)
-                self.assertTrue(stdout.call_args.args[0].startswith(picker.CODEX_DRAFT))
+                self.assertTrue(stdout.call_args.args[0].startswith(picker.CODEX_HANDOFF))
+
+    def test_codex_handoffs_bulk_schemas_privacy_and_stale_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            codex = home / ".codex"
+            sessions_dir = codex / "sessions"
+            archived_dir = codex / "archived_sessions"
+            backup_dir = home / "dev/codex-sessions"
+            for folder in (sessions_dir, archived_dir, backup_dir):
+                folder.mkdir(parents=True)
+
+            def write_jsonl(path, rows):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                return path
+
+            ids = {
+                "modern": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "event_only": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                "legacy": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "item_tagged": "dddddddd-dddd-dddd-dddd-dddddddddddd",
+                "compacted": "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+                "image_only": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                "tool_only": "12345678-1234-1234-1234-1234567890ab",
+                "oversized": "87654321-4321-4321-4321-ba0987654321",
+            }
+            write_jsonl(codex / "session_index.jsonl", [
+                {"id": ids["modern"], "thread_name": "Modern refactor", "updated_at": "2026-12-05T10:00:00Z"},
+            ])
+
+            # 1. Modern schema with wrappers, IDE preamble, developer/system/commentary/tools, and final answer.
+            modern = write_jsonl(sessions_dir / f"2026/12/05/rollout-2026-12-05T09-00-00-{ids['modern']}.jsonl", [
+                {"timestamp": "2026-12-05T09:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/modern"}},
+                {"timestamp": "2026-12-05T09:00:01Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "system", "content": [{"type": "input_text", "text": "System prompt secret"}],
+                }},
+                {"timestamp": "2026-12-05T09:00:02Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Developer secret"}],
+                }},
+                {"timestamp": "2026-12-05T09:00:03Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "# AGENTS.md instructions for /work\n<INSTRUCTIONS>Hidden rules</INSTRUCTIONS>\n<permissions instructions>Hidden perms</permissions instructions>\n# Context from my IDE setup:\nOpen files: secret.py\n## My request for Codex:\nFix the login redirect loop.<system-reminder>Hidden reminder</system-reminder>"},
+                    ],
+                }},
+                {"timestamp": "2026-12-05T09:00:04Z", "type": "response_item", "payload": {
+                    "type": "function_call", "name": "shell", "arguments": "{\"cmd\":\"cat .env\"}",
+                }},
+                {"timestamp": "2026-12-05T09:00:05Z", "type": "response_item", "payload": {
+                    "type": "function_call_output", "output": "API_KEY=do-not-leak",
+                }},
+                {"timestamp": "2026-12-05T09:00:06Z", "type": "response_item", "payload": {
+                    "type": "reasoning", "summary": [{"type": "summary_text", "text": "Internal reasoning secret"}],
+                }},
+                {"timestamp": "2026-12-05T09:00:07Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "assistant", "phase": "commentary",
+                    "content": [{"type": "output_text", "text": "Intermediate commentary secret"}],
+                }},
+                {"timestamp": "2026-12-05T09:00:08Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "assistant", "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "Fixed the redirect loop in auth.py and passed tests."}],
+                }},
+                {"timestamp": "2026-12-05T09:01:00Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "Now add a regression test for expired cookies."}],
+                }},
+            ])
+            # Older duplicate copy of modern in the same source must lose to the newer dated path.
+            write_jsonl(sessions_dir / f"2026/12/04/rollout-2026-12-04T09-00-00-{ids['modern']}.jsonl", [
+                {"timestamp": "2026-12-04T09:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/stale"}},
+                {"timestamp": "2026-12-04T09:00:01Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Stale copy prompt"}],
+                }},
+            ])
+
+            # 2. Older event_msg-only schema with task_complete.
+            write_jsonl(archived_dir / f"rollout-2026-11-01T10-00-00-{ids['event_only']}.jsonl", [
+                {"timestamp": "2026-11-01T10:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/events"}},
+                {"timestamp": "2026-11-01T10:00:01Z", "type": "event_msg", "payload": {"type": "user_message", "message": "Audit the backup scripts."}},
+                {"timestamp": "2026-11-01T10:00:02Z", "type": "event_msg", "payload": {"type": "agent_message", "phase": "commentary", "message": "Scanning files..."}},
+                {"timestamp": "2026-11-01T10:00:03Z", "type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "All backup scripts verified cleanly."}},
+            ])
+
+            # 3. Legacy pre-envelope unwrapped schema (no type: session_meta, top-level message items, env cwd).
+            write_jsonl(backup_dir / f"rollout-2025-09-01T10-00-00-{ids['legacy']}.jsonl", [
+                {"id": ids["legacy"], "timestamp": "2025-09-01T10:00:00Z", "instructions": "Legacy system secret"},
+                {"record_type": "state"},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>\n  <cwd>/work/legacy</cwd>\n</environment_context>"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Migrate the legacy CLI parser."}]},
+                {"type": "function_call_output", "output": "LEGACY_TOOL_SECRET"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Migrated parser and updated unit tests."}]},
+            ])
+
+            # 4. Externally-tagged RolloutLine item schema.
+            write_jsonl(backup_dir / f"rollout-2026-12-06T10-00-00-{ids['item_tagged']}.jsonl", [
+                {"timestamp": "2026-12-06T10:00:00Z", "item": {"SessionMeta": {"cwd": "/work/tagged"}}},
+                {"timestamp": "2026-12-06T10:00:01Z", "item": {"EventMsg": {"UserMessage": {"message": "Check externally tagged events."}}}},
+                {"timestamp": "2026-12-06T10:00:02Z", "item": {"EventMsg": {"AgentMessage": {"message": "Externally tagged events look good."}}}},
+            ])
+
+            # 5. Compacted rollout.
+            write_jsonl(backup_dir / f"rollout-2026-12-02T10-00-00-{ids['compacted']}.jsonl", [
+                {"timestamp": "2026-12-02T10:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/compacted"}},
+                {"timestamp": "2026-12-02T10:05:00Z", "type": "compacted", "payload": {
+                    "message": "Built the storage layer and verified SQLite WAL locks.",
+                    "replacement_history": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Implement storage layer"}]},
+                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Storage layer passes."}]},
+                    ],
+                }},
+            ])
+
+            # 6. Image-only, tool-only, and oversized-only fallbacks.
+            write_jsonl(backup_dir / f"rollout-2026-12-01T10-00-00-{ids['image_only']}.jsonl", [
+                {"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/image"}},
+                {"timestamp": "2026-12-01T10:00:01Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AAA"}],
+                }},
+            ])
+            write_jsonl(backup_dir / f"rollout-2026-12-01T11-00-00-{ids['tool_only']}.jsonl", [
+                {"timestamp": "2026-12-01T11:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/tools"}},
+                {"timestamp": "2026-12-01T11:00:01Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": [{"type": "input_text", "text": "<turn_aborted>Interrupted</turn_aborted>"}],
+                }},
+                {"timestamp": "2026-12-01T11:00:02Z", "type": "response_item", "payload": {
+                    "type": "function_call_output", "output": "ONLY_TOOL_PAYLOAD",
+                }},
+            ])
+            oversized_path = backup_dir / f"rollout-2026-12-01T12-00-00-{ids['oversized']}.jsonl"
+            oversized_path.write_text(
+                json.dumps({"timestamp": "2026-12-01T12:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/big"}}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "x" * (picker.codex_archive.MAX_LINE + 128)}]}}) + "\n"
+            )
+
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {"CODEX_HOME": "", "PRESUME_CODEX_DIR": ""}):
+                first = picker.codex_archive.build_handoffs()
+                self.assertEqual(first, {"written": 8, "unchanged": 0, "no_text": 3, "skipped": 0})
+                second = picker.codex_archive.build_handoffs()
+                self.assertEqual(second, {"written": 0, "unchanged": 8, "no_text": 3, "skipped": 0})
+                forced = picker.codex_archive.build_handoffs(force=True)
+                self.assertEqual(forced, {"written": 8, "unchanged": 0, "no_text": 3, "skipped": 0})
+
+                root = picker.codex_archive.handoffs()
+                self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+                docs = {}
+                for label, sid in ids.items():
+                    artifact = root / f"{sid}.json"
+                    self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
+                    docs[label] = json.loads(artifact.read_text())
+
+                modern_doc = docs["modern"]
+                self.assertEqual(modern_doc["version"], picker.codex_archive.HANDOFF_VERSION)
+                self.assertEqual(modern_doc["summary"], "Fix the login redirect loop.")
+                self.assertEqual(modern_doc["last_message"], "Now add a regression test for expired cookies.")
+                self.assertIn("Last answer (before the latest request):", modern_doc["handoff"])
+                for expected in ("Fix the login redirect loop.", "Fixed the redirect loop in auth.py",
+                                 "Now add a regression test for expired cookies."):
+                    self.assertIn(expected, modern_doc["handoff"])
+                for secret in ("System prompt secret", "Developer secret", "Hidden rules", "Hidden perms",
+                               "secret.py", "Hidden reminder", "API_KEY=do-not-leak", "Internal reasoning secret",
+                               "Intermediate commentary secret", "Stale copy prompt"):
+                    self.assertNotIn(secret, modern_doc["handoff"])
+
+                self.assertEqual(docs["event_only"]["parser_source"], "event_msg")
+                self.assertIn("All backup scripts verified cleanly.", docs["event_only"]["handoff"])
+                self.assertNotIn("Scanning files...", docs["event_only"]["handoff"])
+
+                self.assertEqual(docs["legacy"]["cwd"], "/work/legacy")
+                self.assertEqual(docs["legacy"]["summary"], "Migrate the legacy CLI parser.")
+                self.assertIn("Migrated parser and updated unit tests.", docs["legacy"]["handoff"])
+                for secret in ("Legacy system secret", "LEGACY_TOOL_SECRET"):
+                    self.assertNotIn(secret, docs["legacy"]["handoff"])
+
+                self.assertEqual(docs["item_tagged"]["summary"], "Check externally tagged events.")
+                self.assertIn("Externally tagged events look good.", docs["item_tagged"]["handoff"])
+
+                self.assertEqual(docs["compacted"]["parser_source"], "compacted")
+                self.assertIn("Built the storage layer and verified SQLite WAL locks.", docs["compacted"]["handoff"])
+
+                self.assertEqual(docs["image_only"]["status"], "no_text")
+                self.assertEqual(docs["image_only"]["summary"], "[No text · image only]")
+                self.assertEqual(docs["image_only"]["last_message"], "[Image]")
+                self.assertEqual(docs["tool_only"]["status"], "no_text")
+                self.assertEqual(docs["tool_only"]["summary"], "[No conversation text]")
+                self.assertNotIn("ONLY_TOOL_PAYLOAD", docs["tool_only"]["handoff"])
+                self.assertEqual(docs["oversized"]["status"], "no_text")
+                self.assertEqual(docs["oversized"]["summary"], "[No text · oversized lines skipped]")
+
+                # Cached previews show up in the picker rows.
+                by_id = {row.session_id: row for row in picker.codex_sessions()}
+                self.assertEqual(by_id[ids["modern"]].summary, "Fix the login redirect loop.")
+                self.assertEqual(by_id[ids["modern"]].last_message, "Now add a regression test for expired cookies.")
+                self.assertEqual(by_id[ids["legacy"]].summary, "Migrate the legacy CLI parser.")
+                self.assertEqual(by_id[ids["image_only"]].last_message, "[Image]")
+
+                # Stale cache refreshes when rollout content changes or cache version is outdated.
+                with modern.open("a") as stream:
+                    stream.write(json.dumps({
+                        "timestamp": "2026-12-05T09:05:00Z", "type": "response_item",
+                        "payload": {"type": "message", "role": "user",
+                                    "content": [{"type": "input_text", "text": "Ship the cookie fix."}]},
+                    }) + "\n")
+                event_artifact = root / f"{ids['event_only']}.json"
+                stale_doc = json.loads(event_artifact.read_text())
+                stale_doc["version"] = 1
+                event_artifact.write_text(json.dumps(stale_doc))
+                refreshed = picker.codex_archive.build_handoffs()
+                self.assertEqual(refreshed, {"written": 2, "unchanged": 6, "no_text": 3, "skipped": 0})
+                self.assertEqual(json.loads((root / f"{ids['modern']}.json").read_text())["last_message"],
+                                 "Ship the cookie fix.")
+
+                # World-readable handoff is ignored by reads and rejected by writes.
+                target = root / f"{ids['legacy']}.json"
+                target.chmod(0o644)
+                legacy_row = next(r for r in picker.codex_archive.discover_rollouts() if r.session_id == ids["legacy"])
+                self.assertIsNone(picker.codex_archive.read_handoff(legacy_row))
+                with self.assertRaisesRegex(ValueError, "not a private file"):
+                    picker.codex_archive.build_handoffs()
+                target.chmod(0o600)
+
+                # Guard against placing handoffs inside Pi's Git-synced sessions repository.
+                with self.assertRaisesRegex(psync.SyncError, "outside the Pi transcript repository"):
+                    psync.update_codex_handoffs(root.parent)
+
+    def test_encrypted_codex_history_gets_an_explicit_fallback(self):
+        from pi_codex_archive import parse_rollout_stream, render_handoff, summarize_parsed
+
+        raw = b'{"type":"response_item","payload":{"type":"compaction","encrypted_content":"ciphertext"}}\n'
+        parsed = parse_rollout_stream(io.BytesIO(raw))
+        self.assertFalse(parsed.has_text)
+        self.assertEqual(summarize_parsed(parsed), ("[Encrypted Codex history]", "[No readable message]"))
+        handoff = render_handoff(parsed, name="Fixture", cwd="/fixture")
+        self.assertIn("encrypted compaction", handoff)
+        self.assertNotIn("ciphertext", handoff)
 
     def test_name_summary_last_message_and_work_time(self):
         with tempfile.TemporaryDirectory() as tmp:
