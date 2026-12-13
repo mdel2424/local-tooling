@@ -19,6 +19,7 @@ import tempfile
 import time
 
 import pi_session_archive as archive
+from pi_session_picker import CODEX_DRAFT
 
 ARCHIVE_DEST = f"refs/heads/{archive.BRANCH}"
 ARCHIVE_TRACKING = f"refs/remotes/origin/{archive.BRANCH}"
@@ -109,6 +110,7 @@ class Sync:
         self.root = directory
         self.gitdir = directory / ".git"
         self.progress_fd = progress_fd
+        self.codex_draft = None
 
     def git(self, *args, check=True, input=None):
         verb = 2 if args[0] == "-c" else 0
@@ -400,7 +402,7 @@ class Sync:
             pos = flags.index("--")
             flags, separator, remaining = flags[:pos], ["--"], flags[pos + 1:]
         native = "--native" in flags
-        picker_flags = [arg for arg in ("--cwd-only", "--archived") if arg in flags]
+        picker_flags = [arg for arg in ("--cwd-only", "--archived", "--codex") if arg in flags]
         flags = pi_args_without_picker_flags(flags)
         args = flags + separator + remaining
         native_only = {"-h", "--help", "-v", "--version", "-p", "--print", "--mode", "--list-models", "--export",
@@ -409,8 +411,8 @@ class Sync:
         if (native or any(flag.split("=", 1)[0] in native_only for flag in flags[1:])
                 or not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
                 or not picker.is_file() or not shutil.which("fzf")):
-            if "--archived" in picker_flags:
-                raise SyncError("`presume --archived` requires the interactive fzf picker.")
+            if {"--archived", "--codex"}.intersection(picker_flags):
+                raise SyncError("The archived and Codex views require the interactive fzf picker.")
             return args, False
 
         if self.gitdir.exists():
@@ -436,12 +438,21 @@ class Sync:
         if result.returncode in (1, 130, -2, archive.ARCHIVED_CANCEL):
             return None, True
         if result.returncode in (0, archive.ARCHIVED_OPEN):
+            if result.stdout.startswith(CODEX_DRAFT):
+                self.codex_draft = result.stdout.removeprefix(CODEX_DRAFT)
+                if not 0 < len(self.codex_draft) <= 16_384 or b"\0" in self.codex_draft:
+                    raise SyncError("The Codex draft was empty or too large.")
+                # Start a new Pi draft; never forward positional arguments that could auto-submit.
+                safe = ["--offline"] if "--offline" in flags else []
+                if args[1:] != safe:
+                    report("Opening a fresh Pi draft; other launch arguments are not applied.")
+                return safe, True
             chosen = Path(os.fsdecode(result.stdout))
             if (chosen.parent.parent == self.root and session_id(str(chosen.relative_to(self.root)))
                     and not chosen.is_symlink() and not chosen.parent.is_symlink() and chosen.is_file()):
                 return ["--session", str(chosen), *args[1:]], True
-        if "--archived" in picker_flags:
-            raise SyncError("Could not open the fzf archive view.")
+        if {"--archived", "--codex"}.intersection(picker_flags):
+            raise SyncError("Could not open the requested fzf view.")
         print("psync: using Pi's built-in session picker.", file=sys.stderr)
         return args, True
 
@@ -471,14 +482,28 @@ class Sync:
             args, prepared = self.pick_resume(args)
             if args is None:
                 return 0
-        if not self.gitdir.exists():
-            print("psync: not set up; starting Pi locally (no sync).", file=sys.stderr)
-            os.execv(binary, [binary, *args])
-        self.verify_repo()
-        with tempfile.TemporaryFile() as progress:
-            return self.launch_with_worker(args, binary, prepared, progress.fileno())
+        with contextlib.ExitStack() as stack:
+            draft_fds = ()
+            env = None
+            if self.codex_draft is not None:
+                # Only Pi inherits this anonymous file. No draft text in argv or on disk by name.
+                draft = stack.enter_context(tempfile.TemporaryFile())
+                draft.write(self.codex_draft)
+                draft.seek(0)
+                self.codex_draft = None
+                draft_fds = (draft.fileno(),)
+                env = dict(os.environ, PSYNC_CODEX_DRAFT_FD=str(draft.fileno()))
+            if not self.gitdir.exists():
+                print("psync: not set up; starting Pi locally (no sync).", file=sys.stderr)
+                if env is None:
+                    os.execv(binary, [binary, *args])
+                os.set_inheritable(draft_fds[0], True)
+                os.execve(binary, [binary, *args], env)
+            self.verify_repo()
+            progress = stack.enter_context(tempfile.TemporaryFile())
+            return self.launch_with_worker(args, binary, prepared, progress.fileno(), env, draft_fds)
 
-    def launch_with_worker(self, args, binary, prepared, progress_fd):
+    def launch_with_worker(self, args, binary, prepared, progress_fd, env=None, draft_fds=()):
         with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as live:
             with self.lock("git"):
                 try:
@@ -521,7 +546,7 @@ class Sync:
             if closing is not None:
                 return 128 + closing
             # Pi inherits the active lock and writer so a killed wrapper cannot start sync early.
-            with subprocess.Popen([binary, *args], pass_fds=(fd, writer)) as child:
+            with subprocess.Popen([binary, *args], pass_fds=(fd, writer, *draft_fds), env=env) as child:
                 if closing is not None:
                     close_signal, closing = closing, None
                     close(close_signal, None)
@@ -539,7 +564,7 @@ class Sync:
 
 LAUNCH_COMMANDS = {
     "pi": "Start Pi and sync interactive sessions on exit",
-    "presume": "Pick a Pi session (--cwd-only, --archived, or --native) and sync on exit",
+    "presume": "Pick a session (--cwd-only, --archived, --codex, or --native) and sync on exit",
 }
 
 
@@ -556,7 +581,7 @@ def pi_binary():
 
 def pi_args_without_picker_flags(args):
     end = args.index("--") if "--" in args else len(args)
-    return [a for a in args[:end] if a not in {"--native", "--cwd-only", "--archived"}] + args[end:]
+    return [a for a in args[:end] if a not in {"--native", "--cwd-only", "--archived", "--codex"}] + args[end:]
 
 
 def should_sync(args):
@@ -607,8 +632,8 @@ def main():
             picker = args.action == "presume"
             if not should_sync(pi_args):
                 stripped = pi_args_without_picker_flags(pi_args) if picker else pi_args
-                if picker and pi_args.count("--archived") != stripped.count("--archived"):
-                    raise SyncError("`presume --archived` requires the interactive fzf picker and default session storage.")
+                if picker and any(pi_args.count(flag) != stripped.count(flag) for flag in ("--archived", "--codex")):
+                    raise SyncError("The archived and Codex views require interactive fzf and default session storage.")
                 native_args = ["--resume", *stripped] if picker else pi_args
                 os.execv(binary, [binary, *native_args])
             return sync.launch(["--resume", *pi_args] if picker else pi_args, binary, picker=picker)

@@ -302,6 +302,46 @@ class PickerTests(unittest.TestCase):
             self.assertEqual([c.kwargs["query"] for c in choose.call_args_list], ["", "find", ""])
             self.assertEqual(picker.archive_state(root), hidden)
 
+    def test_codex_view_deduplicates_backups_and_outputs_only_a_draft_on_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            local = home / ".codex/sessions"
+            backup = home / "dev/codex-sessions"
+            for folder in (local, backup):
+                folder.mkdir(parents=True)
+            def rollout(directory, key, cwd, extra=()):
+                path = directory / f"rollout-2026-12-04T12-00-00-{key}.jsonl"
+                records = [dict(type="session_meta", payload=dict(cwd=cwd, timestamp="2026-12-04T12:00:00Z")), *extra]
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return path
+            def message(role, text, phase=None):
+                return dict(type="response_item", payload=dict(type="message", role=role, phase=phase,
+                    content=[dict(type="input_text" if role == "user" else "output_text", text=text)]))
+            rollout(local, "11111111-1111-1111-1111-111111111111", "/local")
+            rollout(backup, "11111111-1111-1111-1111-111111111111", "/duplicate")
+            old = rollout(backup, "22222222-2222-2222-2222-222222222222", "/archived", [
+                message("user", "<environment_context>Do not copy</environment_context>"),
+                message("user", "Original task"), message("assistant", "Private commentary", "commentary"),
+                message("developer", "Private instructions"), message("assistant", "Tests passed", "final_answer"),
+                message("user", "Next request"), {"type": "response_item", "payload": {"type": "function_call_output", "output": "Tool logs"}},
+            ])
+            original = old.read_bytes()
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {"CODEX_HOME": "", "PRESUME_CODEX_DIR": ""}):
+                rows = picker.codex_sessions()
+                self.assertEqual({row.cwd for row in rows}, {"/local", "/archived"})
+                archive_only = picker.codex_sessions("/archived")
+                self.assertEqual([row.path for row in archive_only], [old])
+                result = subprocess.CompletedProcess([], 0, b"\0\0" + b"0\tfixture\0")
+                with patch.object(picker, "choose", return_value=result), patch.object(picker.sys.stdout.buffer, "write") as stdout:
+                    self.assertEqual(picker.select_session(home / "pi", [], codex=True, current="/archived"), 0)
+                payload = stdout.call_args.args[0]
+                self.assertTrue(payload.startswith(picker.CODEX_DRAFT))
+                for expected in (b"Original task", b"Tests passed", b"Next request"):
+                    self.assertIn(expected, payload)
+                for forbidden in (b"Tool logs", b"Do not copy", b"Private commentary", b"Private instructions"):
+                    self.assertNotIn(forbidden, payload)
+                self.assertEqual(old.read_bytes(), original)
+
     def test_name_summary_last_message_and_work_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

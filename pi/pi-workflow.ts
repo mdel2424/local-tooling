@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { closeSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -19,7 +19,26 @@ async function sameWorkspace(requested: unknown, cwd: string): Promise<boolean> 
   } catch { return false; }
 }
 
+function takeCodexDraft(): string | undefined {
+  const value = process.env.PSYNC_CODEX_DRAFT_FD;
+  delete process.env.PSYNC_CODEX_DRAFT_FD;
+  if (!value || !/^\d{1,6}$/.test(value) || Number(value) < 3) return;
+  const fd = Number(value);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 || stat.size > 16_384) return;
+    return readFileSync(fd, "utf8");
+  } catch { return; }
+  finally { try { closeSync(fd); } catch { /* Already closed. */ } }
+}
+
 export default function (pi: ExtensionAPI) {
+  let draft = takeCodexDraft();
+  if (draft) pi.on("session_start", (_event, ctx) => {
+    const text = draft;
+    draft = undefined;
+    if (text && ctx.mode === "tui") ctx.ui.setEditorText(text);
+  });
   // Keep the handoff across /resume and /reload, but don't pass it to nested agent processes.
   const runtime = globalThis as typeof globalThis & { [presumeCwdKey]?: string };
   if (process.env.PSYNC_PRESUME_CWD_FILE) {
