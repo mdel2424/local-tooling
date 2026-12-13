@@ -1,0 +1,14 @@
+--- a/src/runtime.ts
++++ b/src/runtime.ts
+@@ -124 +124 @@
+-			const cells = width - dotWidth - 1;
++			const cells = Math.min(LEVEL_WINDOW, width - dotWidth - 1);
+@@ -126,7 +126 @@
+-			// Stretch one rolling window to the space available, newest level first.
+-			const window = renderLevelBar(levels, Math.min(cells, LEVEL_WINDOW));
+-			let bar = "";
+-			for (let i = 0; i < cells; i++) {
+-				const level = window[window.length - 1 - Math.floor(i * window.length / cells)] ?? " ";
+-				bar += level === " " ? "·" : level;
+-			}
++			const bar = renderLevelBar(levels, cells).split("").reverse().join("").replaceAll(" ", "·");

@@ -175,11 +175,16 @@ test("the five-hour guard checks before the first request and again mid-run", as
   await start();
   // No provider response for this prompt has arrived yet.
   assert.match((await context()).messages[0].content, /5h 20% remaining.*delegate_to_agy/);
-  const reading = headers(Date.now());
-  events.after_provider_response({ headers: { ...reading, "x-codex-primary-used-percent": "75", "x-codex-secondary-used-percent": "10" } }, ctx);
+  const report5h = (used) => events.after_provider_response({ headers: { ...headers(Date.now()),
+    "x-codex-primary-used-percent": String(used), "x-codex-secondary-used-percent": "10" } }, ctx);
+  report5h(75);
   assert.equal(await context(), undefined);
   assert.equal(await call("bash"), undefined);
-  events.after_provider_response({ headers: { ...reading, "x-codex-primary-used-percent": "76", "x-codex-secondary-used-percent": "10" } }, ctx);
+  report5h(93);
+  assert.doesNotMatch((await context()).messages[0].content, /AGY-first mode/);
+  report5h(93.5);
+  assert.match((await context()).messages[0].content, /AGY-first mode.*delegate_to_agy.*even if it looks small/);
+  report5h(76);
   assert.match((await context()).messages[0].content, /5h 24% remaining.*delegate_to_agy/);
   assert.equal(messages[0].content, "Existing instructions");
   active = ["bash"];

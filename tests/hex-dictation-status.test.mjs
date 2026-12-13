@@ -57,6 +57,12 @@ test("fits a responsive meter before the scroll indicator without disturbing it 
   }
 });
 
+test("an inline meter joins the border with no blank padding", () => {
+  const border = "─".repeat(100);
+  const result = placeBadgeOnLeft(border, () => "● ▃▅▂·", (text) => text.length, (text) => text, "");
+  assert.equal(result, "──● ▃▅▂·" + "─".repeat(92));
+});
+
 test("renders Hex recording and transcription once, and clears when status is unavailable", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const responses = [result("idle"), result("recording", "service"), result("recording", "dictation"),
