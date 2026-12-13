@@ -57,7 +57,7 @@ fi
 Apply these patches in order on a fresh install. On an existing install, apply only the missing patches:
 
 ```sh
-for change in final-only enter-submits quiet-footer prompt-meter compact-meter; do
+for change in final-only enter-submits quiet-footer prompt-meter compact-meter fit-meter; do
   patch --forward -p1 -d ~/.pi/agent/npm/node_modules/@sfgartland/better-pi-voice \
     < "patches/better-pi-voice-0.2.1-$change.patch"
 done
@@ -80,7 +80,7 @@ For an offline fallback, install [Hex](https://github.com/anomalyco/hex/blob/dev
 
 These reports count recorded tokens; `/quota` and `agy usage` show remaining account quota and resets, not what each conversation consumed.
 
-GPT stays in Pi and prefers delegating substantial work to AGY at **50% weekly Codex quota remaining or less**, or below **25% in the five-hour window**. Pi auto-approves same-workspace delegations when the quota reading is no more than 15 minutes old. `--supervised`, other workspaces, and other file-backed AGY tools still require approval. To bypass the quota safeguards, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.
+GPT stays in Pi and prefers delegating substantial work to AGY at **50% weekly Codex quota remaining or less**, or below **25% in the five-hour window**. Pi rechecks between model requests. If Codex tries to run local tools before handing off, Pi asks before spending more quota on local work. Pi auto-approves same-workspace delegations when the quota reading is no more than 15 minutes old. `--supervised`, other workspaces, and other file-backed AGY tools still require approval. To bypass the quota safeguards, start Pi with `PI_ALLOW_LOW_CODEX=1 pi`.
 
 Pi 1.9.0 shipped native Gemini sign-in for [Google AI Ultra](https://github.com/earendil-works/pi/pull/12614), not Google AI Pro. An AI Studio key uses the separate Gemini API allowance.
 

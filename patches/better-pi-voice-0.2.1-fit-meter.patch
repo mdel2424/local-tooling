@@ -1,0 +1,17 @@
+--- a/src/runtime.ts
++++ b/src/runtime.ts
+@@ -13,0 +14 @@
++import { LEVEL_WINDOW } from "./formats.ts";
+@@ -123 +124 @@
+-			const cells = Math.min(24, width - dotWidth - 1);
++			const cells = width - dotWidth - 1;
+@@ -125,2 +126,7 @@
+-			// Put the latest level next to the dot, not at the far end of the meter.
+-			const bar = renderLevelBar(levels, cells).split("").reverse().join("");
++			// Stretch one rolling window to the space available, newest level first.
++			const window = renderLevelBar(levels, Math.min(cells, LEVEL_WINDOW));
++			let bar = "";
++			for (let i = 0; i < cells; i++) {
++				const level = window[window.length - 1 - Math.floor(i * window.length / cells)] ?? " ";
++				bar += level === " " ? "·" : level;
++			}

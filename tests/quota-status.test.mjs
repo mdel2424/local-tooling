@@ -63,7 +63,7 @@ test("handoff starts at 1% weekly, not five-hour quota, and ignores expired read
   assert.equal(weeklyHandoffDue({ "5h": entry(2) }, now), false);
 });
 
-test("low Codex quota prefers approved AGY delegation and saves private checkpoints without blocking input", async (t) => {
+test("critical weekly Codex quota saves private checkpoints without blocking input", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-codex-cutoff-"));
   const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((name) => [name, process.env[name]]));
   t.after(async () => {
@@ -95,8 +95,7 @@ test("low Codex quota prefers approved AGY delegation and saves private checkpoi
   const turn = makeTurn();
   await events.before_agent_start(turn, ctx);
   await events.before_agent_start(turn, ctx);
-  assert.equal(turn.systemPromptOptions.promptGuidelines.length, 1);
-  assert.match(turn.systemPromptOptions.promptGuidelines[0], /mcp__agy_partner__delegate_to_agy.*approval prompts/);
+  assert.equal(turn.systemPromptOptions.promptGuidelines, undefined);
   const noTool = makeTurn([]);
   await events.before_agent_start(noTool, ctx);
   assert.equal(noTool.systemPromptOptions.promptGuidelines, undefined);
@@ -139,6 +138,69 @@ test("low Codex quota prefers approved AGY delegation and saves private checkpoi
   const bypassed = makeTurn();
   await events.before_agent_start(bypassed, ctx);
   assert.equal(bypassed.systemPromptOptions.promptGuidelines, undefined);
+});
+
+test("a five-hour drop mid-run prefers AGY and requires approval for local work", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-agy-midrun-"));
+  const saved = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_ALLOW_LOW_CODEX"].map((key) => [key, process.env[key]]));
+  process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.PI_ALLOW_LOW_CODEX;
+  const events = {};
+  const delegate = "mcp__agy_partner__delegate_to_agy";
+  let active = ["bash", delegate];
+  let supervised = false;
+  let approved = false;
+  let confirmations = 0;
+  extension({ on: (name, fn) => { events[name] = fn; }, registerCommand() {},
+    getActiveTools: () => active, getFlag: () => supervised });
+  t.after(async () => {
+    await events.session_shutdown();
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  const ctx = { mode: "tui", hasUI: true, model: { provider: "openai-codex", id: "gpt-6.2-astra" },
+    ui: { confirm: async (title) => { assert.match(title, /Spend Codex quota/); confirmations++; return approved; } } };
+  const start = () => events.before_agent_start({ systemPromptOptions: { selectedTools: [...active] } }, ctx);
+  const messages = [{ role: "system", content: "Existing instructions" }, { role: "user", content: "Fixture" }];
+  const context = (c = ctx) => events.context_with_system({ messages }, c);
+  const call = (toolName, c = ctx) => events.tool_call({ toolName }, c);
+  await start();
+  const reading = headers(Date.now());
+  events.after_provider_response({ headers: { ...reading, "x-codex-primary-used-percent": "75", "x-codex-secondary-used-percent": "10" } }, ctx);
+  assert.equal(await context(), undefined);
+  assert.equal(await call("bash"), undefined);
+  events.after_provider_response({ headers: { ...reading, "x-codex-primary-used-percent": "76", "x-codex-secondary-used-percent": "10" } }, ctx);
+  assert.match((await context()).messages[0].content, /5h 24% remaining.*delegate_to_agy/);
+  assert.equal(messages[0].content, "Existing instructions");
+  active = ["bash"];
+  assert.match((await context()).messages[0].content, /delegation is unavailable/);
+  active = ["bash", delegate];
+  assert.equal(await context({ ...ctx, model: { provider: "another-provider" } }), undefined);
+  assert.equal(await call(delegate), undefined);
+  assert.equal(await call("agy_checkpoint"), undefined);
+  assert.equal(confirmations, 0);
+  const blocked = await Promise.all([call("bash"), call("edit")]);
+  assert.ok(blocked.every((r) => r.block));
+  assert.equal(confirmations, 1);
+  events.tool_execution_end({ toolName: delegate, isError: true, durationMs: 42 });
+  assert.equal((await call("bash")).block, true);
+  events.tool_execution_end({ toolName: delegate, isError: false, durationMs: 42 });
+  assert.equal(await call("read"), undefined);
+  assert.equal(await context(), undefined);
+  await start();
+  approved = true;
+  assert.equal(await call("bash"), undefined);
+  assert.equal(await call("edit"), undefined);
+  assert.equal(confirmations, 2);
+  await start();
+  supervised = true;
+  assert.equal(await call("bash"), undefined); // pi-workflow still asks the supervised approval.
+  assert.equal(confirmations, 2);
+  process.env.PI_ALLOW_LOW_CODEX = "1";
+  assert.equal(await context(), undefined);
 });
 
 test("footer caches only quotas, reloads locally, and respects offline", async () => {

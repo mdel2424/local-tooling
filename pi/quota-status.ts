@@ -15,7 +15,7 @@ const checkpointTool = "agy_checkpoint";
 const checkpointLimit = 4_000;
 const checkpointGuidance = `Weekly Codex quota is at or below ${handoffThreshold}%. For substantive work, call ${checkpointTool} early, before long operations or delegating, and update it when progress matters. Keep a concise, self-contained note: workspace goal, progress and changed paths, checks run, unresolved work and the next concrete step. Include no secrets, unnecessary personal data, or transcript dumps. Keep it local; any AGY delegation still uses the existing approval flow.`;
 export const agyDelegate = "mcp__agy_partner__delegate_to_agy";
-const lowCodexGuidance = `Low Codex quota: keep coordinating and replying in Pi, but use ${agyDelegate} for the substantive work on nontrivial requests. Make one scoped handoff early rather than doing the same investigation or edits locally first. Choose the role that fits, ask AGY for a concise result with files changed and checks run, and verify the outcome without redoing the work. Pass the current workspace's absolute path as cwd. Respect any approval prompts; if declined or unavailable, do not retry automatically. Answer simple questions directly and honor user requests to work solo.`;
+const lowCodexGuidance = `Keep coordinating and replying in Pi. For substantive work not yet handed off, make one scoped ${agyDelegate} call now rather than continuing local investigation or edits. Use the current workspace's absolute path as cwd. Ask for concise findings and checks, then verify without redoing the work. Answer simple questions directly and honor requests to work solo. If delegation or local work is declined, do not repeat the denied call.`;
 type Window = typeof windows[number];
 type Provider = typeof providers[number];
 type Quota = { remaining: number; observedAt: number; resetAt?: number };
@@ -214,6 +214,8 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   let agyQuery: Promise<void> | undefined;
   let agyProblem = "";
   let working = false;
+  let handedOff = false;
+  let localQuotaApproval: Promise<boolean> | undefined;
   let firstDelta: number | undefined;
   let lastDelta: number | undefined;
   let streamedMs = 0;
@@ -415,6 +417,8 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     checkpointRegistered = true;
   };
   pi.on("before_agent_start", async ({ systemPromptOptions }, ctx) => {
+    handedOff = false;
+    localQuotaApproval = undefined;
     const now = usesCodexSafeguard(ctx) ? await refreshCodex() : undefined;
     const tools = systemPromptOptions.selectedTools;
     const addRule = (rule: string) => {
@@ -428,9 +432,35 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     } else if (tools.includes(checkpointTool)) {
       systemPromptOptions.selectedTools = tools.filter((tool) => tool !== checkpointTool);
     }
-    if (now !== undefined && tools.includes(agyDelegate) && lowCodexWindows(snapshots.chatgpt, now).length) {
-      addRule(lowCodexGuidance);
+  });
+  const currentLow = async () => lowCodexWindows(snapshots.chatgpt, await refreshCodex());
+  pi.on("context_with_system", async ({ messages }, ctx) => {
+    const [head, ...rest] = messages;
+    if (!usesCodexSafeguard(ctx) || handedOff || head?.role !== "system") return;
+    const low = await currentLow();
+    if (!low.length) return;
+    const guidance = pi.getActiveTools().includes(agyDelegate) ? lowCodexGuidance
+      : "Antigravity delegation is unavailable. For substantial work, tell the user and suggest enabling the AGY bridge or switching models instead of spending the remaining Codex quota.";
+    const note = `Low Codex quota (${low.join(", ")} remaining). ${guidance}`;
+    const content = typeof head.content === "string" ? `${head.content}\n\n${note}`
+      : [...head.content, { type: "text" as const, text: note }];
+    return { messages: [{ ...head, content }, ...rest] };
+  });
+  pi.on("tool_call", async ({ toolName }, ctx) => {
+    if (!usesCodexSafeguard(ctx) || handedOff || pi.getFlag("supervised") || toolName === checkpointTool ||
+        toolName.startsWith("mcp__agy_partner__")) return;
+    const low = await currentLow();
+    if (!low.length) return;
+    localQuotaApproval ??= ctx.hasUI
+      ? ctx.ui.confirm("Spend Codex quota on local tools for this prompt?",
+        `Remaining: ${low.join(", ")}. Decline to keep local tools blocked and prefer AGY.`, { signal: ctx.signal })
+      : Promise.resolve(false);
+    if (!(await localQuotaApproval)) {
+      return { block: true, reason: `Local tools declined while Codex quota is low. Use ${agyDelegate} if available and appropriate, or stop and report the limit. Do not retry local tools.` };
     }
+  });
+  pi.on("tool_execution_end", ({ toolName, isError, durationMs }) => {
+    if (toolName === agyDelegate && !isError && durationMs !== undefined) handedOff = true;
   });
   pi.on("after_provider_response", ({ headers }, ctx) => {
     if (ctx.mode === "tui" && ctx.model?.provider === chatgptProvider) update("chatgpt", chatgptHeaders(headers, Date.now()));
