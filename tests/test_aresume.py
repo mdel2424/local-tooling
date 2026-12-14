@@ -441,7 +441,8 @@ while True:
         proc.send_signal(signal.SIGHUP)
         proc.wait(timeout=5)
 
-        # Wait for the detached _sync-on-exit worker to push to the bare remote.
+        # Wait for the detached _sync-on-exit worker to finish pushing and release active.lock.
+        import fcntl
         pushed_db = False
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
@@ -453,6 +454,13 @@ while True:
                 pushed_db = True
                 break
             time.sleep(0.1)
+        lock_path = state / "active.lock"
+        if lock_path.exists():
+            fd = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            finally:
+                os.close(fd)
         self.assertTrue(pushed_db, f"detached worker did not push after SIGHUP; log={(state / 'terminal-close.log').read_text() if (state / 'terminal-close.log').exists() else 'missing'}")
 
     @unittest.skipUnless(shutil.which("kitty"), "needs kitty installed")

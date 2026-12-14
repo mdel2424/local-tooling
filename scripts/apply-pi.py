@@ -72,7 +72,7 @@ class Installer:
                 if key not in target:
                     target[key] = val
                     changed = True
-                elif key in {"mcpServers", "terminal"} and isinstance(target[key], dict):
+                elif key in {"mcpServers", "terminal", "compaction", "modelOverrides"} and isinstance(target[key], dict):
                     changed = merge(target[key], val, f"{key}.") or changed
                 elif target[key] != val:
                     self.report("kept", path, f"existing {prefix}{key}")
@@ -136,6 +136,12 @@ class Installer:
                            json.loads((ROOT / "configs/agy-settings.snippet.json").read_text()))
         self.json_defaults(agent / "settings.json", {
             "defaultThinkingLevel": "high", "showHardwareCursor": True,
+            "compaction": {
+                "modelOverrides": {
+                    # gpt-6.2-sol has a 500k window with a 2x pricing tier above 272k tokens; compact at 250k.
+                    "openai-codex/gpt-6.2-sol": {"reserveTokens": 250000, "keepRecentTokens": 24000},
+                },
+            },
         })
         self.json_defaults(agent / "keybindings.json", {
             "app.thinking.toggle": [], "app.tools.expand": ["ctrl+alt+o"],

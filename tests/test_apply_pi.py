@@ -86,6 +86,11 @@ class PiInstallTests(unittest.TestCase):
         self.assertEqual(json.loads(cfg.read_text()), {
             **defaults, "defaultThinkingLevel": "high", "showHardwareCursor": True,
             "terminal": {"trueColor": False},
+            "compaction": {
+                "modelOverrides": {
+                    "openai-codex/gpt-6.2-sol": {"reserveTokens": 250000, "keepRecentTokens": 24000},
+                },
+            },
         })
         keys = json.loads((self.agent / "keybindings.json").read_text())
         self.assertEqual(keys["app.thinking.toggle"], [])

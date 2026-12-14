@@ -55,12 +55,12 @@ export default async function workPlan(pi: ExtensionAPI) {
     name: "update_plan",
     label: "Update plan",
     description: "Show or update a short ordered checklist in the interactive UI. This only updates progress; it does not run the plan or perform work.",
-    promptGuidelines: ["In interactive Pi, for substantial multi-step work, use update_plan early with 2–5 concrete steps. Do not delay a required AGY handoff. Mark the current step in_progress and update when the active step changes or work stops. Only mark verified work completed. Skip plans for simple questions and routine single-step tasks."],
+    promptGuidelines: ["In interactive Pi, for substantial multi-step work, use update_plan early with 2–5 concrete steps. Always batch update_plan in parallel with your real tool calls—never spend a solo turn just updating the plan. Do not delay a required AGY handoff. Mark the current step in_progress and update when the active step changes or work stops. Only mark verified work completed. Skip plans for simple questions and routine single-step tasks."],
     parameters: Type.Object({ plan: Type.Array(Type.Object({
       step: Type.String({ minLength: 1, maxLength: 120 }),
       status: Type.Union(states.map((status) => Type.Literal(status))),
     }), { minItems: 2, maxItems: 5 }) }),
-    executionMode: "sequential",
+    executionMode: "parallel",
     renderShell: "self",
     renderCall: () => ({ render: () => [], invalidate() {} }),
     renderResult: (_result, _options, theme, ctx) => ({
