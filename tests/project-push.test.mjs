@@ -71,7 +71,8 @@ test("project opt-in is remembered; only a queued clean commit can be pushed on 
     events.agent_before_settle({ outcome: completed ? "completed" : "error" });
     await events.agent_settled({ aborted }, ctx);
   };
-  const queue = () => tool.execute("fixture", { commit: next }, undefined, undefined, ctx);
+  const queue = (milestone = "Finish the fixture migration", verification = "Migration and rollback checks passed") =>
+    tool.execute("fixture", { commit: next, milestone, verification }, undefined, undefined, ctx);
   await events.session_start({}, ctx);
   await events.session_start({}, ctx);
   assert.equal(prompts, 1);
@@ -80,6 +81,13 @@ test("project opt-in is remembered; only a queued clean commit can be pushed on 
   dirty = false; upstream = other;
   assert.equal(await start(), false);
   upstream = base;
+  assert.ok(await start());
+  head = next;
+  await assert.rejects(queue(" "), /completed milestone/);
+  await assert.rejects(queue("Finish the migration", " "), /verified/);
+  await finish(true);
+  assert.deepEqual(network, []); // A finished turn and a new commit alone are not enough.
+  head = base;
   assert.ok(await start());
   head = next;
   await queue();

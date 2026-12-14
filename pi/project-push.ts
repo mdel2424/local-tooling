@@ -130,10 +130,20 @@ export default async function projectPush(pi: ExtensionAPI, loadSchema = () => i
     name: tool,
     label: "Queue project push",
     defaultActive: false,
-    description: "Queue one verified task commit for the opted-in GitHub branch after the turn settles. Does not stage, commit, or push now.",
-    promptGuidelines: ["This project opted into auto-push. Once implementation is complete and verified, stage only files you changed for the task and create one scoped Git commit (never amend, stage unrelated files, or commit secrets). Call queue_project_push with the exact commit SHA as the last tool. Do not push separately unless explicitly requested by the user. Skip this for no changes, plan-only or incomplete work, or explicit requests not to commit or push."],
-    parameters: Type.Object({ commit: Type.String({ pattern: sha.source }) }),
-    async execute(_id, { commit }, _signal, _update, ctx) {
+    description: "Queue the verified commit for a substantial, finished milestone on the opted-in GitHub branch. Does not stage, commit, or push now.",
+    promptGuidelines: [
+      "Auto-push is for finished, substantial milestones only: a feature, redesign, migration, or significant fix. A turn ending is not a milestone. Do not create a commit for auto-push or queue one during questions, planning, small edits, intermediate iterations, or while the user is still refining the same work. A context switch is a checkpoint only if the prior work is complete and verified; if it is unclear whether the milestone is finished, leave it local.",
+      "At a verified milestone, stage only task files and create one scoped Git commit. Never amend, stage unrelated files, or commit secrets. Call queue_project_push with the exact SHA, the completed milestone, and what verified it. Respect requests not to commit or push. An explicit request to push can be handled separately with normal Git safety checks.",
+    ],
+    parameters: Type.Object({
+      commit: Type.String({ pattern: sha.source }),
+      milestone: Type.String({ minLength: 1, maxLength: 240, description: "The substantial, completed outcome (not an intermediate step)." }),
+      verification: Type.String({ minLength: 1, maxLength: 240, description: "The checks that passed for this milestone." }),
+    }),
+    async execute(_id, { commit, milestone, verification }, _signal, _update, ctx) {
+      if (!milestone?.trim() || !verification?.trim()) {
+        throw new Error("Describe the completed milestone and the checks that verified it.");
+      }
       if (!run || !safe(ctx) || !sha.test(commit) || !(await validCommit(run, commit))) {
         throw new Error("Auto-push requires a clean worktree and one new commit on the approved branch.");
       }
