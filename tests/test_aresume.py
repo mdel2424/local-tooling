@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools" / "aresume"
@@ -480,6 +481,49 @@ while True:
             "assert matched == {'agy'}, matched\n"
         )
         subprocess.run(["kitty", "+runpy", code], check=True, capture_output=True, text=True)
+
+    def test_agy_statusline_resets_stale_ctx_after_checkpoint_until_next_turn(self):
+        status_mod = load_module("agy_statusline_mod", ROOT / "bin" / "agy-statusline.py")
+        cid = "b8249609-38ab-4e30-bb44-71566bf78f24"
+        t_path = self.tmp / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        t_path.parent.mkdir(parents=True, exist_ok=True)
+        t_path.write_text(
+            json.dumps({"step_index": 613, "type": "PLANNER_RESPONSE", "input_tokens": 2438, "cache_read_tokens": 489697, "output_tokens": 36}) + "\n"
+            + json.dumps({"step_index": 614, "type": "USER_INPUT", "content": "/compact"}) + "\n"
+            + json.dumps({"step_index": 615, "type": "CHECKPOINT", "input_tokens": 2604, "cache_read_tokens": 490477, "output_tokens": 4452}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Right after /compact, agy still reports stale 97.8% -> statusline drops to ~0.9%/1M (green).
+        stale_payload = {
+            "session_id": cid,
+            "context_window": {"used_percentage": 97.8, "context_window_size": 1_000_000},
+        }
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_DIR": str(self.tmp / "antigravity-cli")}):
+            seg = status_mod.build_context_segment(stale_payload["context_window"], compact=False, data=stale_payload)
+            self.assertIn("~0.9%", seg)
+            self.assertIn(status_mod.GREEN, seg)
+            self.assertNotIn("97.8%", seg)
+
+            # If a future agy release resets used_percentage itself (e.g. 2.5%), pass it through untouched.
+            fresh_payload = {
+                "session_id": cid,
+                "context_window": {"used_percentage": 2.5, "context_window_size": 1_000_000},
+            }
+            seg_fresh = status_mod.build_context_segment(fresh_payload["context_window"], compact=False, data=fresh_payload)
+            self.assertIn("2.5%", seg_fresh)
+            self.assertNotIn("~", seg_fresh)
+
+            # After the next PLANNER_RESPONSE runs, trust agy's live used_percentage directly.
+            with t_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"step_index": 618, "type": "PLANNER_RESPONSE", "input_tokens": 19213, "cache_read_tokens": 0, "output_tokens": 567}) + "\n")
+            post_turn_payload = {
+                "transcript_path": str(t_path),
+                "context_window": {"used_percentage": 42.0, "context_window_size": 1_000_000},
+            }
+            seg_post = status_mod.build_context_segment(post_turn_payload["context_window"], compact=False, data=post_turn_payload)
+            self.assertIn("42.0%", seg_post)
+            self.assertNotIn("~", seg_post)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import re
 import sys
 from typing import Any
@@ -112,11 +113,113 @@ def make_bar(pct: float, width: int = 10) -> str:
     return f"{color}{''.join(chars)}{RESET}"
 
 
-def build_context_segment(ctx: dict[str, Any], compact: bool) -> str:
-    used_pct = ctx.get("used_percentage")
-    if not isinstance(used_pct, (int, float)):
-        used_pct = 0.0
-    used_pct = max(0.0, min(100.0, float(used_pct)))
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+TRANSCRIPT_TAIL_BYTES = 262_144
+
+
+def resolve_transcript_path(data: dict[str, Any]) -> Path | None:
+    raw_path = data.get("transcript_path")
+    if isinstance(raw_path, str) and raw_path.strip():
+        candidate = Path(raw_path.strip()).expanduser()
+        if candidate.is_file():
+            return candidate
+
+    candidates: list[str] = []
+    for key in ("session_id", "conversation_id", "cascade_id"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    for nested_key in ("session", "conversation"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            for key in ("id", "session_id", "conversation_id"):
+                val = nested.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+
+    base_dir = Path(os.environ.get("ANTIGRAVITY_CLI_DIR") or Path.home() / ".gemini/antigravity-cli").expanduser()
+    for cid in candidates:
+        if not SAFE_ID_RE.fullmatch(cid) or cid in (".", ".."):
+            continue
+        candidate = base_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def latest_checkpoint_if_unfollowed(transcript_path: Path) -> dict[str, Any] | None:
+    try:
+        size = transcript_path.stat().st_size
+        start = max(0, size - TRANSCRIPT_TAIL_BYTES)
+        with transcript_path.open("rb") as f:
+            if start:
+                f.seek(start)
+            raw = f.read()
+    except OSError:
+        return None
+
+    lines = raw.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        step_type = obj.get("type")
+        if step_type == "PLANNER_RESPONSE":
+            return None
+        if step_type == "CHECKPOINT":
+            return obj
+    return None
+
+
+def effective_context_pct(data: dict[str, Any], ctx: dict[str, Any]) -> tuple[float, bool]:
+    raw_pct = ctx.get("used_percentage")
+    used_pct = float(raw_pct) if isinstance(raw_pct, (int, float)) else 0.0
+    used_pct = max(0.0, min(100.0, used_pct))
+
+    transcript_path = resolve_transcript_path(data)
+    if transcript_path is None:
+        return used_pct, False
+
+    checkpoint = latest_checkpoint_if_unfollowed(transcript_path)
+    if checkpoint is None:
+        return used_pct, False
+
+    out_tok = checkpoint.get("output_tokens")
+    in_tok = checkpoint.get("input_tokens")
+    cache_tok = checkpoint.get("cache_read_tokens")
+    out_val = float(out_tok) if isinstance(out_tok, (int, float)) and out_tok > 0 else 0.0
+    pre_val = (
+        (float(in_tok) if isinstance(in_tok, (int, float)) and in_tok > 0 else 0.0)
+        + (float(cache_tok) if isinstance(cache_tok, (int, float)) and cache_tok > 0 else 0.0)
+    )
+    win_size = ctx.get("context_window_size")
+    win_val = float(win_size) if isinstance(win_size, (int, float)) and win_size > 0 else 0.0
+
+    # Derive the same ceiling scale agy used for used_percentage when available
+    # (e.g. auto-compaction ceiling ~500k on a 1M model), falling back to window size.
+    if pre_val > 0 and used_pct > 0:
+        ceiling = pre_val / (used_pct / 100.0)
+    else:
+        ceiling = win_val
+
+    est_pct = max(0.0, min(100.0, (out_val / ceiling) * 100.0)) if (ceiling > 0 and out_val > 0) else 0.0
+
+    # Only override if agy's reported used_percentage still looks stale (pre-compaction).
+    if used_pct > max(est_pct * 2.0, 10.0):
+        return est_pct, True
+    return used_pct, False
+
+
+def build_context_segment(ctx: dict[str, Any], compact: bool, *, data: dict[str, Any] | None = None) -> str:
+    used_pct, estimated = effective_context_pct(data or {}, ctx)
 
     if used_pct >= 85:
         pct_color = RED
@@ -132,7 +235,8 @@ def build_context_segment(ctx: dict[str, Any], compact: bool) -> str:
 
     bar_width = 6 if compact else 10
     bar = make_bar(used_pct, width=bar_width)
-    return f"{DIM}ctx{RESET} {bar} {pct_color}{BOLD}{used_pct:.1f}%{RESET}{size_suffix}"
+    tilde = "~" if estimated else ""
+    return f"{DIM}ctx{RESET} {bar} {pct_color}{BOLD}{tilde}{used_pct:.1f}%{RESET}{size_suffix}"
 
 
 def build_tokens_segment(ctx: dict[str, Any]) -> str:
@@ -242,7 +346,7 @@ def build_metrics_line(data: dict[str, Any], width: int) -> str:
         model_name = str(model_obj.get("display_name") or model_obj.get("id") or "")
 
     def collect(is_compact: bool) -> list[str]:
-        items: list[str] = [build_context_segment(ctx_dict, compact=is_compact)]
+        items: list[str] = [build_context_segment(ctx_dict, compact=is_compact, data=data)]
         items.extend(build_quota_segments(data.get("quota"), model_name, compact=is_compact))
         tok_seg = build_tokens_segment(ctx_dict)
         if tok_seg:
