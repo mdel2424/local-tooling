@@ -29,6 +29,8 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 
 The Pi footer groups current context (**Ctx**), session token totals (**In** and **Out**), and cost. **In** excludes separately reported cache tokens. **Out** counts generated tokens, including reasoning and tool calls, not just visible text. Model, effort, and speed sit opposite the workspace; account quotas sit opposite usage when there's room. **TPS avg** uses provider-reported output tokens (including reasoning) over active streaming time. It excludes the wait before the first token, tool execution, and aborted or buffered responses too short to measure. The average starts fresh when you open or reload Pi.
 
+Pi asks once per trusted Git project with a GitHub upstream whether to auto-push completed work. `/autopush` changes the choice or authorizes a different branch. Opt-in only applies to one scoped commit from a clean, up-to-date checkout after a successful turn; it skips supervised/offline sessions, never force-pushes, and is separate from private Pi session sync.
+
 Select **Graphite** via `/settings` → **Theme** for neutral chrome and color reserved for status. Multi-step tasks can show a live checklist above the prompt; `/steps` expands or collapses it without changing tool permissions.
 
 In fullscreen Pi, the top line pins the user prompt for the part of the transcript you're reading. **Page Up/Down** jump between messages; **Alt+Page Up/Down** scroll by page. **Ctrl+O** expands or collapses tool details, and clicking a finished tool row expands just that row. **Ctrl+T** toggles thinking blocks.
