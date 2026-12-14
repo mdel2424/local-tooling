@@ -61,7 +61,6 @@ class PiInstallTests(unittest.TestCase):
         self.assertEqual((self.bin / "async").resolve(), ROOT / "tools/async")
         self.assertEqual((self.bin / "agy-title.py").resolve(), ROOT / "bin/agy-title.py")
         self.assertEqual((self.home / ".gemini/config/skills/pi-context-bridge").resolve(), ROOT / "skills/pi-context-bridge")
-        self.assertEqual((self.home / ".gemini/config/skills/reload").resolve(), ROOT / "skills/reload")
         self.assertEqual((self.home / ".gemini/config/skills/document-workflows").resolve(), ROOT / "skills/document-workflows")
         self.assertEqual(skill.resolve(), ROOT / "skills/pi-sync-setup")
         self.assertEqual(managed.read_text(), "managed launcher")

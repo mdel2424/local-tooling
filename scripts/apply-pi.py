@@ -140,8 +140,6 @@ class Installer:
         self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")
         self.link(ROOT / "skills/pi-context-bridge", home / ".agents/skills/pi-context-bridge")
         self.link(ROOT / "skills/pi-context-bridge", home / ".gemini/config/skills/pi-context-bridge")
-        self.link(ROOT / "skills/reload", home / ".agents/skills/reload")
-        self.link(ROOT / "skills/reload", home / ".gemini/config/skills/reload")
         self.link(ROOT / "skills/document-workflows", home / ".gemini/config/skills/document-workflows")
         self.link(ROOT / "skills/agy-partner", agent / "skills/agy-partner")
         self.link(ROOT / "skills/document-workflows", agent / "skills/document-workflows")
