@@ -193,24 +193,27 @@ test("the five-hour guard checks before the first request and again mid-run", as
     wk: { remaining: 90, observedAt: prior, resetAt: prior + 24 * hour },
   }));
   await start();
-  // No provider response for this prompt has arrived yet.
-  assert.match((await context()).messages[0].content, /5h 20% remaining.*delegate_to_agy/);
+  // No provider response for this prompt has arrived yet. Leading system prompt must stay untouched to preserve prefix caching.
+  const initialLow = await context();
+  assert.equal(initialLow.messages[0], messages[0]);
+  assert.equal(initialLow.messages.at(-1).role, "system");
+  assert.match(initialLow.messages.at(-1).content, /5h 20% remaining.*delegate_to_agy/);
   const report5h = (used, weeklyUsed = 20) => events.after_provider_response({ headers: { ...headers(Date.now()),
     "x-codex-primary-used-percent": String(used), "x-codex-secondary-used-percent": String(weeklyUsed) } }, ctx);
   report5h(75);
   assert.equal(await context(), undefined);
   assert.equal(await call("bash"), undefined);
   report5h(93);
-  assert.doesNotMatch((await context()).messages[0].content, /AGY-first mode/);
+  assert.doesNotMatch((await context()).messages.at(-1).content, /AGY-first mode/);
   report5h(93.5);
-  assert.match((await context()).messages[0].content, /AGY-first mode.*delegate_to_agy.*even if it looks small/);
+  assert.match((await context()).messages.at(-1).content, /AGY-first mode.*delegate_to_agy.*even if it looks small/);
   assert.equal(await call("bash"), undefined); // 80% weekly, even with under 7% of the short window.
   assert.equal(confirmations, 0);
   report5h(76);
-  assert.match((await context()).messages[0].content, /5h 24% remaining.*delegate_to_agy/);
+  assert.match((await context()).messages.at(-1).content, /5h 24% remaining.*delegate_to_agy/);
   assert.equal(messages[0].content, "Existing instructions");
   active = ["bash"];
-  assert.match((await context()).messages[0].content, /delegation is unavailable/);
+  assert.match((await context()).messages.at(-1).content, /delegation is unavailable/);
   active = ["bash", delegate];
   assert.equal(await context({ ...ctx, model: { provider: "another-provider" } }), undefined);
   assert.equal(await call(delegate), undefined);
@@ -220,13 +223,13 @@ test("the five-hour guard checks before the first request and again mid-run", as
   assert.equal(warnings.length, warned);
   assert.match(warnings.at(-1), /5h 24%.*won’t prompt/);
   report5h(20, 80);
-  assert.match((await context()).messages[0].content, /wk 20% remaining.*delegate_to_agy/);
+  assert.match((await context()).messages.at(-1).content, /wk 20% remaining.*delegate_to_agy/);
   assert.equal(await call("bash"), undefined);
   report5h(20, 85);
   assert.equal(await call("bash"), undefined); // Exactly 15% is still warning-only.
   assert.equal(confirmations, 0);
   report5h(20, 86);
-  assert.match((await context()).messages[0].content, /wk 14% remaining.*delegate_to_agy/);
+  assert.match((await context()).messages.at(-1).content, /wk 14% remaining.*delegate_to_agy/);
   assert.match(warnings.at(-1), /may require confirmation/);
   const blocked = await Promise.all([call("bash"), call("edit")]);
   assert.ok(blocked.every((r) => r.block));

@@ -508,7 +508,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     };
   };
   pi.on("context_with_system", async ({ messages }, ctx) => {
-    const [head, ...rest] = messages;
+    const [head] = messages;
     if (!usesCodexSafeguard(ctx) || handedOff || head?.role !== "system") return;
     const { low, agyFirst, confirmLocal } = await currentLow();
     const tier = low.map((reading) => reading.split(" ")[0]).join("+") + (confirmLocal ? ":confirm" : agyFirst ? ":first" : "");
@@ -520,9 +520,8 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     const guidance = pi.getActiveTools().includes(agyDelegate) ? (agyFirst ? agyFirstGuidance : lowCodexGuidance)
       : `Antigravity delegation is unavailable. For ${agyFirst ? "any work requiring tools or investigation" : "substantial work"}, tell the user and suggest enabling the AGY bridge or switching models instead of spending the remaining Codex quota.`;
     const note = `Low Codex quota (${low.join(", ")} remaining). ${guidance}`;
-    const content = typeof head.content === "string" ? `${head.content}\n\n${note}`
-      : [...head.content, { type: "text" as const, text: note }];
-    return { messages: [{ ...head, content }, ...rest] };
+    // Append a trailing system update rather than mutating messages[0], so volatile quota readings never invalidate the prompt prefix cache.
+    return { messages: [...messages, { role: "system" as const, content: note, timestamp: Date.now() }] };
   });
   pi.on("tool_call", async ({ toolName }, ctx) => {
     if (!usesCodexSafeguard(ctx) || handedOff || pi.getFlag("supervised") || toolName === checkpointTool ||
