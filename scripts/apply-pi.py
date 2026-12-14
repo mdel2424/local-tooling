@@ -111,6 +111,7 @@ class Installer:
     def install(self, *, desktop=False):
         home, agent = self.home, self.agent
         local_bin = home / ".local/bin"
+        self.link(ROOT / "configs/kitty-agent.conf", home / ".config/kitty/agent-palette.conf")
         self.link(ROOT / "bin/agy-statusline.py", local_bin / "agy-statusline.py")
         if desktop or Path("/usr/bin/chatgpt").is_file():
             self.link(ROOT / "bin/chatgpt-desktop-launcher", local_bin / "chatgpt-desktop-launcher")
@@ -120,7 +121,6 @@ class Installer:
                            json.loads((ROOT / "configs/agy-settings.snippet.json").read_text()))
         self.json_defaults(agent / "settings.json", {
             "defaultThinkingLevel": "high", "hideThinkingBlock": True, "showHardwareCursor": True,
-            "terminal": {"showTerminalProgress": False},
         })
         self.json_defaults(agent / "keybindings.json", {
             "tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"],

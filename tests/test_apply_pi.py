@@ -67,11 +67,12 @@ class PiInstallTests(unittest.TestCase):
             self.assertIn('. "$HOME/.config/agent-sync/presume.sh"', rc)
         self.assertEqual(json.loads(cfg.read_text()), {
             **defaults, "defaultThinkingLevel": "high", "hideThinkingBlock": True, "showHardwareCursor": True,
-            "terminal": {"trueColor": False, "showTerminalProgress": False},
+            "terminal": {"trueColor": False},
         })
         keys = json.loads((self.agent / "keybindings.json").read_text())
         self.assertIn("pageUp", keys["tui.altScreen.previousPrompt"])
         self.assertIn("pageDown", keys["tui.altScreen.nextPrompt"])
+        self.assertEqual((self.home / ".config/kitty/agent-palette.conf").resolve(), ROOT / "configs/kitty-agent.conf")
         self.assertTrue((self.agent / "extensions/transcript-view.ts").is_file())
         self.assertTrue((self.agent / "extensions/hex-dictation-status.ts").is_symlink())
         self.assertEqual(set(json.loads(self.agy.read_text())["mcpServers"]), {"pi-partner", "unrelated"})

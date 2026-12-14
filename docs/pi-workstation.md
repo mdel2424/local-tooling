@@ -31,7 +31,7 @@ The Pi footer groups current context (**Ctx**), session token totals (**In** and
 
 Pi asks once per trusted Git project with a GitHub upstream whether to auto-push completed work. `/autopush` changes the choice or authorizes a different branch. Opt-in only applies to one scoped commit from a clean, up-to-date checkout after a successful turn; it skips supervised/offline sessions, never force-pushes, and is separate from private Pi session sync.
 
-Select **Graphite** via `/settings` → **Theme** for neutral chrome and color reserved for status. Multi-step tasks can show a live checklist above the prompt; `/steps` expands or collapses it without changing tool permissions.
+For the Antigravity-inspired terminal style, add `include agent-palette.conf` to `~/.config/kitty/kitty.conf` and choose Pi’s **system** theme. Kitty owns the colors; Pi inherits them. **Graphite** remains available in `/settings` → **Theme**. Multi-step tasks can show a live checklist above the prompt; `/steps` toggles its detail without changing tool permissions.
 
 In fullscreen Pi, the top line pins the user prompt for the part of the transcript you're reading. **Page Up/Down** jump between messages; **Alt+Page Up/Down** scroll by page. **Ctrl+O** expands or collapses tool details, and clicking a finished tool row expands just that row. **Ctrl+T** toggles thinking blocks.
 

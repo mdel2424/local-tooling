@@ -1,6 +1,6 @@
 import { SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { Container, ScrollView, Text, VStack, isViewportTUI, mixColors, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
+import { Container, ScrollView, Text, VStack, isViewportTUI, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
 const empty: Component = { render: () => [], invalidate() {} };
@@ -36,9 +36,11 @@ function collectPrompts(component: Component, lines: readonly string[], row: num
   // Only walk plain containers whose cached line ranges match the rendered transcript.
   if (component.constructor !== Container) return;
   const layout = (component as Component & { childLines?: ChildLines }).childLines;
-  if (layout?.lines !== lines || layout.children.length !== layout.parts.length) return;
+  if (layout?.lines !== lines || !Array.isArray(layout.children) || !Array.isArray(layout.parts) ||
+      layout.children.length !== layout.parts.length) return;
   for (const [i, child] of layout.children.entries()) {
     const part = layout.parts[i];
+    if (!Array.isArray(part)) return;
     collectPrompts(child, part, row, prompts);
     row += part.length;
   }
@@ -63,7 +65,8 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
   const root = mounted.layoutRoot;
   if (!(root instanceof VStack)) return () => {};
   const viewport = root.children.find((child) => child instanceof ScrollView && child.primary);
-  if (!(viewport instanceof ScrollView) || viewport.children.length !== 1) return () => {};
+  if (!(viewport instanceof ScrollView) || viewport.children.length !== 1 ||
+      typeof viewport.updateLayout !== "function" || typeof mounted.scrollToPrompt !== "function") return () => {};
   const document = viewport.children[0];
   const render = document.render;
   const update = viewport.updateLayout;
@@ -120,9 +123,9 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
   const header: Component = {
     render(width) {
       if (!label) return [""];
-      const line = truncateToWidth(` You: ${label}`, width, "…", true);
-      const bg = mixColors(theme.colors.userMessageBg, theme.colors.accent, 0.24);
-      return [theme.style(line, { fg: "userMessageText", bg })];
+      const rail = theme.fg("accent", "│");
+      const prompt = theme.fg("userMessageText", ` You: ${label}`);
+      return [theme.bg("userMessageBg", truncateToWidth(rail + prompt, width, "…", true))];
     },
     invalidate() {},
   };
@@ -146,6 +149,7 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
 export default function (pi: ExtensionAPI) {
   pi.registerToolRenderer((name, next) => {
     const native = next();
+    if (native?.renderShell === "self") return native;
     return {
       renderShell: "self",
       renderCall(args, theme, ctx) {
@@ -155,7 +159,7 @@ export default function (pi: ExtensionAPI) {
         }
         const detail = toolDetail(args);
         const title = theme.fg(ctx.isError ? "error" : "toolTitle", ctx.isError ? `${name} (failed)` : name);
-        return new ToolRow(` ${title}${detail ? `  ${theme.fg("dim", detail)}` : ""}`);
+        return new ToolRow(` ${theme.fg("borderMuted", "│")} ${title}${detail ? `  ${theme.fg("dim", detail)}` : ""}`);
       },
       renderResult(result, options, theme, ctx) {
         if (!options.expanded) return empty;

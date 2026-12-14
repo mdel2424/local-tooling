@@ -16,7 +16,8 @@ import unittest
 
 PI = Path.home() / ".pi/agent/bin/pi"
 EXTENSION = Path(__file__).resolve().parents[1] / "pi/transcript-view.ts"
-PINNED = re.compile(rb" You: Test prompt (\d+) ")
+PINNED = re.compile("│ You: Test prompt (\\d+)\\b".encode())
+SGR = re.compile(rb"\x1b\[[0-9;:]*m")
 
 
 @unittest.skipUnless(os.access(PI, os.X_OK), "needs a managed Pi installation")
@@ -65,9 +66,9 @@ class TranscriptNavigationTests(unittest.TestCase):
                         if exc.errno != errno.EIO:
                             raise
                         break
-                    if str(expected).encode() in PINNED.findall(output):
+                    if str(expected).encode() in PINNED.findall(SGR.sub(b"", output)):
                         return
-            self.fail(f"Expected pinned prompt {expected}; received {PINNED.findall(output)}")
+            self.fail(f"Expected pinned prompt {expected}; received {PINNED.findall(SGR.sub(b'', output))}")
 
         def press(key, expected):
             os.write(fd, key)
