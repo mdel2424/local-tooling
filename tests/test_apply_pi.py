@@ -56,22 +56,28 @@ class PiInstallTests(unittest.TestCase):
         self.invoke("--apply")
         for name in ("pi", "psync", "presume"):
             self.assertEqual((self.bin / name).resolve(), ROOT / "tools/psync")
+        self.assertEqual((self.bin / "aresume").resolve(), ROOT / "tools/aresume")
+        self.assertEqual((self.bin / "async").resolve(), ROOT / "tools/async")
+        self.assertEqual((self.home / ".gemini/config/skills/pi-context-bridge").resolve(), ROOT / "skills/pi-context-bridge")
+        self.assertEqual((self.home / ".gemini/config/skills/document-workflows").resolve(), ROOT / "skills/document-workflows")
         self.assertEqual(skill.resolve(), ROOT / "skills/pi-sync-setup")
         self.assertEqual(managed.read_text(), "managed launcher")
         self.assertEqual(note.read_text(), "Private local instructions")
         self.assertTrue(inputrc.read_text().startswith("set bell-style none\n"))
         self.assertEqual((self.home / ".config/agent-sync/presume.sh").resolve(), ROOT / "configs/presume.sh")
+        self.assertEqual((self.home / ".config/agent-sync/aresume.sh").resolve(), ROOT / "configs/aresume.sh")
         for name in (".bashrc", ".zshrc"):
             rc = (self.home / name).read_text()
             self.assertTrue(rc.startswith("# existing shell config\n"))
             self.assertIn('. "$HOME/.config/agent-sync/presume.sh"', rc)
+            self.assertIn('. "$HOME/.config/agent-sync/aresume.sh"', rc)
         self.assertEqual(json.loads(cfg.read_text()), {
             **defaults, "defaultThinkingLevel": "high", "showHardwareCursor": True,
             "terminal": {"trueColor": False},
         })
         keys = json.loads((self.agent / "keybindings.json").read_text())
         self.assertEqual(keys["app.thinking.toggle"], [])
-        self.assertIn("ctrl+t", keys["app.tools.expand"])
+        self.assertEqual(keys["app.tools.expand"], ["ctrl+o"])
         self.assertIn("pageUp", keys["tui.altScreen.previousPrompt"])
         self.assertIn("pageDown", keys["tui.altScreen.nextPrompt"])
         self.assertEqual((self.home / ".config/kitty/agent-palette.conf").resolve(), ROOT / "configs/kitty-agent.conf")

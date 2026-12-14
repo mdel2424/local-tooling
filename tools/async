@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""Private Git-backed sync and interactive launcher for Antigravity CLI sessions."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import closing, contextmanager
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+MAX_DB_SIZE = 95 * 1024 * 1024
+ARCHIVE_BRANCH = "aresume-archive"
+ARCHIVE_BLOB = "archive.json"
+REPO_NAME_RE = re.compile(r"[\w-]+/[\w.-]+", re.ASCII)
+KEY_RE = re.compile(r"[0-9a-f]{64}")
+
+PASSTHROUGH_SUBCOMMANDS = {
+    "acp", "agent", "agents", "changelog", "conversations", "help", "install",
+    "login", "logout", "mcp", "mic-serve", "models", "plugin", "plugins",
+    "remote-control", "update", "usage",
+}
+PASSTHROUGH_FLAGS = {"-h", "--help", "-v", "--version", "-p", "--print", "--output-format", "--input-format"}
+
+
+def load_aresume_module():
+    script = Path(__file__).resolve().with_name("aresume")
+    loader = importlib.machinery.SourceFileLoader("aresume_lib", str(script))
+    spec = importlib.util.spec_from_loader("aresume_lib", loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["aresume_lib"] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+class SyncError(Exception):
+    pass
+
+
+def report(message: str) -> None:
+    print(f"async: {message}", file=sys.stderr, flush=True)
+
+
+def default_repo_dir() -> Path:
+    env = os.environ.get("AGYSYNC_REPO_DIR")
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".local" / "share" / "agysync" / "repo").resolve()
+
+
+def default_state_dir() -> Path:
+    env = os.environ.get("AGYSYNC_STATE_DIR")
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".local" / "share" / "agysync").resolve()
+
+
+def session_key(conv_id: str) -> str:
+    return hashlib.sha256(conv_id.encode("utf-8")).hexdigest()
+
+
+def is_db_active(conv_db: Path) -> bool:
+    """Return True if a conversation SQLite DB looks actively open/written right now."""
+    wal = conv_db.with_name(conv_db.name + "-wal")
+    shm = conv_db.with_name(conv_db.name + "-shm")
+    now = time.time()
+    for aux in (wal, shm):
+        try:
+            st = aux.stat()
+            if st.st_size > 0 and (now - st.st_mtime) < 15:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def sqlite_snapshot(src: Path, dst: Path) -> None:
+    """Copy a SQLite database safely using SQLite's online backup API."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix=".agysync-", suffix=".db", dir=dst.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        src_uri = f"file:{src}?mode=ro"
+        with closing(sqlite3.connect(src_uri, uri=True, timeout=2.0)) as sconn:
+            with closing(sqlite3.connect(tmp_path, timeout=2.0)) as dconn:
+                sconn.backup(dconn)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def load_archive_flags(db_path: Path) -> dict[str, tuple[int, bool]]:
+    if not db_path.is_file():
+        return {}
+    with closing(sqlite3.connect(db_path)) as db:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(archived)").fetchall()}
+        if not cols:
+            return {}
+        if "version" in cols:
+            rows = db.execute("SELECT conversation_id, version, archived FROM archived").fetchall()
+            return {cid: (int(ver), bool(arch)) for cid, ver, arch in rows}
+        rows = db.execute("SELECT conversation_id, archived FROM archived").fetchall()
+        return {cid: (1, bool(arch)) for cid, arch in rows}
+
+
+def merge_archive_flags(
+    db_path: Path,
+    remote_hashed: dict[str, tuple[int, bool]],
+    known_ids: list[str],
+) -> dict[str, tuple[int, bool]]:
+    """Merge local archive flags with hashed remote flags (visibility wins on tie)."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if not db_path.exists():
+        db_path.touch(mode=0o600, exist_ok=True)
+
+    hash_to_id = {session_key(cid): cid for cid in known_ids}
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS archived ("
+            "conversation_id TEXT PRIMARY KEY, "
+            "archived INTEGER NOT NULL, "
+            "updated_at REAL NOT NULL, "
+            "version INTEGER NOT NULL DEFAULT 1)"
+        )
+        cols = {row[1] for row in db.execute("PRAGMA table_info(archived)").fetchall()}
+        if "version" not in cols:
+            db.execute("ALTER TABLE archived ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+        local_raw = {
+            cid: (int(ver), bool(arch))
+            for cid, ver, arch in db.execute("SELECT conversation_id, version, archived FROM archived")
+        }
+        merged_hashed: dict[str, tuple[int, bool]] = {
+            session_key(cid): flag for cid, flag in local_raw.items()
+        }
+        for key, rflag in remote_hashed.items():
+            lflag = merged_hashed.get(key)
+            if lflag is None or (rflag[0], not rflag[1]) > (lflag[0], not lflag[1]):
+                merged_hashed[key] = rflag
+                if key in hash_to_id:
+                    cid = hash_to_id[key]
+                    db.execute(
+                        "INSERT OR REPLACE INTO archived (conversation_id, archived, updated_at, version) "
+                        "VALUES (?, ?, ?, ?)",
+                        (cid, int(rflag[1]), time.time(), rflag[0]),
+                    )
+        return merged_hashed
+
+
+def decode_archive_blob(data: bytes) -> dict[str, tuple[int, bool]]:
+    payload = json.loads(data)
+    if not isinstance(payload, dict) or payload.get("format") != 1 or not isinstance(payload.get("sessions"), dict):
+        raise SyncError("Unrecognized aresume archive format.")
+    out: dict[str, tuple[int, bool]] = {}
+    for key, val in payload["sessions"].items():
+        if KEY_RE.fullmatch(key) and isinstance(val, list) and len(val) == 2 and isinstance(val[0], int) and isinstance(val[1], bool):
+            out[key] = (val[0], val[1])
+    return out
+
+
+def encode_archive_blob(flags: dict[str, tuple[int, bool]]) -> bytes:
+    body = {"format": 1, "sessions": {k: [v[0], v[1]] for k, v in sorted(flags.items())}}
+    return (json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+class AgySync:
+    def __init__(self, data_dir: Path, repo_dir: Path, state_dir: Path, archive_db: Path, aresume_mod):
+        self.data_dir = data_dir
+        self.repo_dir = repo_dir
+        self.state_dir = state_dir
+        self.archive_db = archive_db
+        self.aresume = aresume_mod
+
+    @property
+    def gitdir(self) -> Path:
+        return self.repo_dir / ".git"
+
+    @contextmanager
+    def lock(self, name: str, *, nonblocking: bool = False):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        path = self.state_dir / f"{name}.lock"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+            fcntl.flock(fd, mode)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def git(self, *args: str, check: bool = True, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", str(self.repo_dir), *args],
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=check,
+        )
+
+    def verify_repo(self) -> None:
+        if not self.gitdir.exists():
+            raise SyncError("Sync repo is not initialized. Run `async init OWNER/agy-sessions` first.")
+        res = self.git("remote", "get-url", "origin", check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            raise SyncError("Sync repo has no `origin` remote configured.")
+
+    def init(self, repo: str) -> None:
+        if not REPO_NAME_RE.fullmatch(repo):
+            raise SyncError("Repository must be in OWNER/REPO format.")
+        if repo.split("/", 1)[1].lower() == "local-tooling":
+            raise SyncError("Refusing to use local-tooling for private Antigravity session sync.")
+        if not shutil.which("gh"):
+            raise SyncError("GitHub CLI (`gh`) is required to verify repository privacy.")
+        gh = subprocess.run(
+            ["gh", "repo", "view", repo, "--json", "isPrivate,nameWithOwner,url"],
+            capture_output=True, text=True,
+        )
+        if gh.returncode != 0:
+            raise SyncError(f"Could not inspect GitHub repository `{repo}`: {gh.stderr.strip()}")
+        info = json.loads(gh.stdout)
+        if not info.get("isPrivate"):
+            raise SyncError(f"Refusing to sync Antigravity conversations to public repository `{repo}`.")
+
+        self.repo_dir.mkdir(parents=True, exist_ok=True)
+        if not self.gitdir.exists():
+            self.git("init", "-b", "main")
+        url = f"https://github.com/{info['nameWithOwner']}.git"
+        existing = self.git("remote", "get-url", "origin", check=False)
+        if existing.returncode == 0:
+            self.git("remote", "set-url", "origin", url)
+        else:
+            self.git("remote", "add", "origin", url)
+        gitignore = self.repo_dir / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text("*.tmp\n*.db-wal\n*.db-shm\n", encoding="utf-8")
+        report(f"Linked private Antigravity sync repo {info['nameWithOwner']} at {self.repo_dir} (no files uploaded yet).")
+        report("Run `async pull` first, then `async push` when ready.")
+
+    def sync_archive_branch(self, known_ids: list[str], *, push: bool = True) -> None:
+        if not self.gitdir.exists():
+            return
+        self.git("fetch", "origin", f"+refs/heads/{ARCHIVE_BRANCH}:refs/remotes/origin/{ARCHIVE_BRANCH}", check=False)
+        remote_flags: dict[str, tuple[int, bool]] = {}
+        show = self.git("show", f"refs/remotes/origin/{ARCHIVE_BRANCH}:{ARCHIVE_BLOB}", check=False)
+        if show.returncode == 0 and show.stdout:
+            try:
+                remote_flags = decode_archive_blob(show.stdout)
+            except (ValueError, SyncError):
+                remote_flags = {}
+
+        merged = merge_archive_flags(self.archive_db, remote_flags, known_ids)
+        if not push or merged == remote_flags:
+            return
+
+        blob_data = encode_archive_blob(merged)
+        blob_oid = self.git("hash-object", "-w", "--stdin", input_bytes=blob_data).stdout.decode().strip()
+        tree_entry = f"100644 blob {blob_oid}\t{ARCHIVE_BLOB}\n".encode()
+        tree_oid = self.git("mktree", input_bytes=tree_entry).stdout.decode().strip()
+        parent_res = self.git("rev-parse", "--verify", f"refs/remotes/origin/{ARCHIVE_BRANCH}", check=False)
+        commit_cmd = ["commit-tree", tree_oid, "-m", "Update aresume archive flags"]
+        if parent_res.returncode == 0:
+            commit_cmd.extend(["-p", parent_res.stdout.decode().strip()])
+        commit_oid = self.git(*commit_cmd).stdout.decode().strip()
+        self.git("update-ref", f"refs/heads/{ARCHIVE_BRANCH}", commit_oid)
+        self.git("push", "origin", f"refs/heads/{ARCHIVE_BRANCH}:refs/heads/{ARCHIVE_BRANCH}", check=False)
+
+    def human_sessions(self) -> list:
+        all_sessions = self.aresume.load_sessions(self.data_dir, include_internal=False)
+        return [s for s in all_sessions if not s.automated]
+
+    def pull(self) -> str:
+        self.verify_repo()
+        with self.lock("git"):
+            fetch = self.git("fetch", "origin", check=False)
+            if fetch.returncode != 0:
+                raise SyncError(fetch.stderr.decode(errors="replace").strip() or "git fetch failed")
+            has_remote_main = self.git("rev-parse", "--verify", "refs/remotes/origin/main", check=False).returncode == 0
+            if has_remote_main:
+                has_head = self.git("rev-parse", "--verify", "HEAD", check=False).returncode == 0
+                if not has_head:
+                    self.git("checkout", "-B", "main", "refs/remotes/origin/main")
+                else:
+                    ff = self.git("merge", "--ff-only", "refs/remotes/origin/main", check=False)
+                    if ff.returncode != 0:
+                        raise SyncError("Sync repo diverged from origin/main; resolve in ~/.local/share/agysync/repo.")
+
+            imported = self._import_from_repo()
+            known_ids = [s.session_id for s in self.human_sessions()]
+            self.sync_archive_branch(known_ids, push=False)
+            return f"Imported {imported} conversation(s)." if imported else "Already up to date."
+
+    def _import_from_repo(self) -> int:
+        conv_src_dir = self.repo_dir / "conversations"
+        conv_dst_dir = self.data_dir / "conversations"
+        index_path = self.repo_dir / "index.json"
+        if not conv_src_dir.is_dir():
+            return 0
+        conv_dst_dir.mkdir(parents=True, exist_ok=True)
+
+        index_entries: dict[str, dict] = {}
+        if index_path.is_file():
+            try:
+                loaded = json.loads(index_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict):
+                    index_entries = loaded["sessions"]
+            except (OSError, ValueError):
+                index_entries = {}
+
+        imported = 0
+        for src_db in conv_src_dir.glob("*.db"):
+            cid = src_db.stem
+            dst_db = conv_dst_dir / src_db.name
+            if dst_db.exists() and is_db_active(dst_db):
+                continue
+            remote_ts = float((index_entries.get(cid) or {}).get("worked_at") or src_db.stat().st_mtime)
+            local_ts = dst_db.stat().st_mtime if dst_db.exists() else 0.0
+            if not dst_db.exists() or remote_ts > local_ts + 2.0:
+                sqlite_snapshot(src_db, dst_db)
+                try:
+                    os.utime(dst_db, (remote_ts, remote_ts))
+                except OSError:
+                    pass
+                imported += 1
+
+        if index_entries:
+            self._merge_local_metadata(index_entries)
+        return imported
+
+    def _merge_local_metadata(self, index_entries: dict[str, dict]) -> None:
+        meta_path = self.data_dir / "cache" / "conversation_metadata.json"
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict = {"conversations": {}}
+        if meta_path.is_file():
+            try:
+                parsed = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("conversations"), dict):
+                    existing = parsed
+            except (OSError, ValueError):
+                return
+
+        convs = existing["conversations"]
+        changed = False
+        for cid, entry in index_entries.items():
+            if not isinstance(entry, dict):
+                continue
+            remote_ts = float(entry.get("worked_at") or 0.0)
+            cur = convs.get(cid)
+            cur_ts = 0.0
+            if isinstance(cur, dict):
+                cur_ts = max(
+                    self.aresume.parse_timestamp((cur.get("summary") or {}).get("UpdatedAt")),
+                    self.aresume.parse_timestamp(cur.get("last_modified_time")),
+                )
+            if cur is None or remote_ts > cur_ts + 2.0:
+                cwd = entry.get("cwd") or ""
+                iso = entry.get("updated_iso") or ""
+                convs[cid] = {
+                    "summary": {
+                        "ID": cid,
+                        "Title": entry.get("title") or "",
+                        "Preview": entry.get("last_message") or entry.get("title") or "",
+                        "NumSteps": int(entry.get("num_steps") or 0),
+                        "Loaded": True,
+                        "UpdatedAt": iso,
+                        "WorkspaceURIs": [f"file://{cwd}"] if cwd else [],
+                        "AppDataDir": "antigravity-cli",
+                        "ProjectID": "default-cli-project",
+                        "Archived": bool(entry.get("native_archived", False)),
+                        "Internal": False,
+                    },
+                    "is_internal": False,
+                    "last_modified_time": iso,
+                }
+                changed = True
+
+        if changed:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".agysync-meta-", dir=meta_path.parent, delete=False) as tmp:
+                json.dump(existing, tmp, indent=2)
+                tmp.write("\n")
+                tmp_path = Path(tmp.name)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, meta_path)
+
+    def push(self, message: str | None = None) -> str:
+        self.verify_repo()
+        with self.lock("git"):
+            sessions = self.human_sessions()
+            conv_src_dir = self.data_dir / "conversations"
+            conv_dst_dir = self.repo_dir / "conversations"
+            conv_dst_dir.mkdir(parents=True, exist_ok=True)
+
+            index_path = self.repo_dir / "index.json"
+            index_sessions: dict[str, dict] = {}
+            if index_path.is_file():
+                try:
+                    loaded = json.loads(index_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict):
+                        index_sessions = loaded["sessions"]
+                except (OSError, ValueError):
+                    index_sessions = {}
+
+            snapshotted = 0
+            skipped_large = 0
+            skipped_active = 0
+            for s in sessions:
+                src_db = conv_src_dir / f"{s.session_id}.db"
+                if not src_db.is_file():
+                    continue
+                if src_db.stat().st_size > MAX_DB_SIZE:
+                    skipped_large += 1
+                    continue
+                if is_db_active(src_db):
+                    skipped_active += 1
+                    continue
+                dst_db = conv_dst_dir / src_db.name
+                prev_ts = float((index_sessions.get(s.session_id) or {}).get("worked_at") or 0.0)
+                if not dst_db.exists() or s.worked_at > prev_ts + 1.0 or src_db.stat().st_mtime > dst_db.stat().st_mtime + 1.0:
+                    sqlite_snapshot(src_db, dst_db)
+                    snapshotted += 1
+                iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(s.worked_at)) if s.worked_at else ""
+                index_sessions[s.session_id] = {
+                    "id": s.session_id,
+                    "cwd": s.cwd,
+                    "title": s.title,
+                    "last_message": s.last_message,
+                    "worked_at": s.worked_at,
+                    "updated_iso": iso,
+                    "num_steps": s.num_steps,
+                    "native_archived": s.native_archived,
+                }
+
+            index_path.write_text(
+                json.dumps({"format": 1, "sessions": index_sessions}, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            self.git("add", "conversations", "index.json")
+            if (self.repo_dir / ".gitignore").exists():
+                self.git("add", ".gitignore")
+            status = self.git("status", "--porcelain").stdout.strip()
+            pushed_msg = "Nothing to push."
+            if status:
+                commit_msg = message or f"Sync Antigravity sessions ({snapshotted} updated)"
+                self.git("commit", "-m", commit_msg)
+                push_res = self.git("push", "-u", "origin", "main", check=False)
+                if push_res.returncode != 0:
+                    raise SyncError(push_res.stderr.decode(errors="replace").strip() or "git push failed")
+                pushed_msg = f"Pushed {snapshotted} updated conversation(s)."
+
+            self.sync_archive_branch([s.session_id for s in sessions], push=True)
+            notes = []
+            if skipped_active:
+                notes.append(f"skipped {skipped_active} active")
+            if skipped_large:
+                notes.append(f"skipped {skipped_large} >95 MiB")
+            return pushed_msg + (f" ({', '.join(notes)})" if notes else "")
+
+    def pull_best_effort(self) -> None:
+        if not self.gitdir.exists() or os.environ.get("AGYSYNC_DISABLE"):
+            return
+        try:
+            report(self.pull())
+        except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            report(f"using local sessions ({exc})")
+
+    def push_best_effort(self) -> None:
+        if not self.gitdir.exists() or os.environ.get("AGYSYNC_DISABLE"):
+            return
+        try:
+            with self.lock("active", nonblocking=True):
+                report(self.push())
+        except BlockingIOError:
+            report("another wrapped agy session is open; deferring push.")
+        except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            report(f"push skipped ({exc}); retry `async push` later.")
+
+    def status(self) -> str:
+        all_sessions = self.aresume.load_sessions(self.data_dir, include_internal=False)
+        human = [s for s in all_sessions if not s.automated]
+        filtered = len(all_sessions) - len(human)
+        lines = [
+            f"Antigravity data dir: {self.data_dir}",
+            f"Human interactive sessions: {len(human)} (filtered out {filtered} Pi-delegated/partner/tmp)",
+        ]
+        if self.gitdir.exists():
+            remote = self.git("remote", "get-url", "origin", check=False).stdout.decode().strip()
+            lines.append(f"Sync repo: {self.repo_dir} -> {remote or '(no origin)'}")
+            st = self.git("status", "--short", "--branch", check=False).stdout.decode().strip()
+            if st:
+                lines.append(st)
+        else:
+            lines.append("Sync repo: not initialized (run `async init OWNER/agy-sessions` for cross-device sync)")
+        return "\n".join(lines)
+
+
+def is_passthrough_agy(args: list[str]) -> bool:
+    if os.environ.get("AGYSYNC_DISABLE"):
+        return True
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return True
+    if args and args[0] in PASSTHROUGH_SUBCOMMANDS:
+        return True
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.split("=", 1)[0] in PASSTHROUGH_FLAGS:
+            return True
+    return False
+
+
+def strip_continue_flags(args: list[str]) -> tuple[bool, list[str]]:
+    want_continue = False
+    rest: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            rest.extend(args[i:])
+            break
+        if arg in ("-c", "--continue"):
+            want_continue = True
+        else:
+            rest.append(arg)
+        i += 1
+    return want_continue, rest
+
+
+def launch_agy(sync: AgySync, agy_args: list[str]) -> int:
+    agy_bin = sync.aresume.find_agy_binary()
+    if not agy_bin:
+        report("could not find `agy` on PATH.")
+        return 1
+
+    if is_passthrough_agy(agy_args):
+        os.execv(agy_bin, [agy_bin, *agy_args])
+
+    want_continue, cleaned_args = strip_continue_flags(agy_args)
+    sync.pull_best_effort()
+
+    final_args = list(cleaned_args)
+    if want_continue:
+        latest = sync.aresume.latest_human_session_for_cwd(sync.data_dir, os.getcwd(), sync.archive_db)
+        if latest is not None:
+            final_args = ["--resume", latest.session_id, *cleaned_args]
+        else:
+            report("no prior human Antigravity session in this directory; starting a fresh session.")
+
+    if not sync.gitdir.exists():
+        os.execv(agy_bin, [agy_bin, *final_args])
+
+    with sync.lock("active"):
+        proc = subprocess.run([agy_bin, *final_args])
+        rc = proc.returncode
+    sync.push_best_effort()
+    return rc
+
+
+def launch_aresume(sync: AgySync, aresume_args: list[str]) -> int:
+    opts, extra_args = sync.aresume.split_args(aresume_args)
+    if opts["help"] or opts["list"]:
+        return sync.aresume.main(aresume_args)
+
+    sync.pull_best_effort()
+    data_dir = opts["data_dir"] or sync.data_dir
+    db_path = opts["archive_db"] or sync.archive_db
+    current_cwd = os.path.realpath(os.getcwd()) if opts["cwd_only"] else None
+
+    if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+        report("interactive terminal required (use `aresume --list` for non-interactive output).")
+        return 1
+    if not shutil.which("fzf"):
+        report("fzf is required for the interactive picker.")
+        return sync.aresume.UNAVAILABLE
+
+    sessions = sync.aresume.load_sessions(data_dir, current_cwd=current_cwd, include_internal=opts["include_internal"])
+    before_flags = load_archive_flags(db_path)
+    selected = sync.aresume.select_session(sessions, db_path, archived=opts["archived"], include_tmp=opts["all"])
+    after_flags = load_archive_flags(db_path)
+    if before_flags != after_flags and sync.gitdir.exists():
+        try:
+            with sync.lock("git"):
+                sync.sync_archive_branch([s.session_id for s in sessions if not s.automated], push=True)
+        except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            report(f"archive sync deferred ({exc})")
+
+    if selected is None:
+        return 0
+
+    agy_bin = sync.aresume.find_agy_binary()
+    if not agy_bin:
+        report("could not find `agy` on PATH.")
+        return 1
+
+    target_cwd = selected.cwd
+    if target_cwd and Path(target_cwd).is_dir():
+        os.chdir(target_cwd)
+        sync.aresume.write_cwd_handoff(target_cwd)
+    elif target_cwd:
+        report(f"workspace no longer exists ({target_cwd}); launching in current directory.")
+
+    cmd = [agy_bin, "--resume", selected.session_id, *extra_args]
+    if not sync.gitdir.exists():
+        os.execv(agy_bin, cmd)
+
+    with sync.lock("active"):
+        proc = subprocess.run(cmd)
+        rc = proc.returncode
+    sync.push_best_effort()
+    return rc
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else argv
+    aresume_mod = load_aresume_module()
+    sync = AgySync(
+        data_dir=aresume_mod.default_data_dir(),
+        repo_dir=default_repo_dir(),
+        state_dir=default_state_dir(),
+        archive_db=aresume_mod.default_archive_db(),
+        aresume_mod=aresume_mod,
+    )
+
+    if raw and raw[0] == "_launch-agy":
+        return launch_agy(sync, raw[1:])
+    if raw and raw[0] == "_launch-aresume":
+        return launch_aresume(sync, raw[1:])
+
+    parser = argparse.ArgumentParser(
+        prog="async",
+        description="Private Git-backed sync for human interactive Antigravity CLI sessions.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("init", help="Link a separate private GitHub repository (verifies privacy; does not upload)").add_argument("repo")
+    sub.add_parser("status", help="Show local Antigravity sync status")
+    sub.add_parser("pull", help="Fetch and import human Antigravity sessions and archive flags")
+    push_p = sub.add_parser("push", help="Snapshot and push modified human Antigravity sessions")
+    push_p.add_argument("message", nargs="?", help="Optional commit message")
+    sub.add_parser("archive-sync", help="Sync aresume archive flags only")
+
+    args = parser.parse_args(raw)
+    try:
+        if args.action == "init":
+            sync.init(args.repo)
+        elif args.action == "status":
+            print(sync.status())
+        elif args.action == "pull":
+            report(sync.pull())
+        elif args.action == "push":
+            report(sync.push(args.message))
+        elif args.action == "archive-sync":
+            sync.verify_repo()
+            with sync.lock("git"):
+                sync.sync_archive_branch([s.session_id for s in sync.human_sessions()], push=True)
+            report("Synced archive flags.")
+        return 0
+    except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        report(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)

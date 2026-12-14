@@ -9,6 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PRESUME_SOURCE = 'if [ -r "$HOME/.config/agent-sync/presume.sh" ]; then . "$HOME/.config/agent-sync/presume.sh"; fi'
+ARESUME_SOURCE = 'if [ -r "$HOME/.config/agent-sync/aresume.sh" ]; then . "$HOME/.config/agent-sync/aresume.sh"; fi'
 
 
 class Installer:
@@ -49,7 +50,7 @@ class Installer:
         else:
             self.add(path, lambda: path.symlink_to(source, target_is_directory=source.is_dir()))
 
-    def json_defaults(self, path, defaults):
+    def json_defaults(self, path, defaults, *, replace_defaults=None):
         existing = {}
         if path.is_symlink():
             self.report("conflict", path, "config symlink kept")
@@ -76,7 +77,12 @@ class Installer:
                     self.report("kept", path, f"existing {prefix}{key}")
             return changed
 
-        if not merge(existing, defaults):
+        migrated = False
+        for key, previous in (replace_defaults or {}).items():
+            if existing.get(key) == previous:
+                existing[key] = defaults[key]
+                migrated = True
+        if not (merge(existing, defaults) or migrated):
             self.report("ok", path)
             return
 
@@ -123,13 +129,16 @@ class Installer:
             "defaultThinkingLevel": "high", "showHardwareCursor": True,
         })
         self.json_defaults(agent / "keybindings.json", {
-            "app.thinking.toggle": [], "app.tools.expand": ["ctrl+t", "ctrl+o"],
+            "app.thinking.toggle": [], "app.tools.expand": ["ctrl+o"],
             "tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"],
             "tui.altScreen.pageUp": ["alt+pageUp"], "tui.altScreen.pageDown": ["alt+pageDown"],
             "tui.altScreen.previousPrompt": ["pageUp", "ctrl+shift+up"],
             "tui.altScreen.nextPrompt": ["pageDown", "ctrl+shift+down"],
-        })
+        }, replace_defaults={"app.tools.expand": ["ctrl+t", "ctrl+o"]})
         self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")
+        self.link(ROOT / "skills/pi-context-bridge", home / ".agents/skills/pi-context-bridge")
+        self.link(ROOT / "skills/pi-context-bridge", home / ".gemini/config/skills/pi-context-bridge")
+        self.link(ROOT / "skills/document-workflows", home / ".gemini/config/skills/document-workflows")
         self.link(ROOT / "skills/agy-partner", agent / "skills/agy-partner")
         self.link(ROOT / "skills/document-workflows", agent / "skills/document-workflows")
         for extension in ("pi-workflow.ts", "quota-status.ts", "session-summary.ts", "transcript-view.ts", "hex-dictation-status.ts", "work-plan.ts", "project-push.ts", "turn-finished-ping.ts"):
@@ -138,12 +147,16 @@ class Installer:
         self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
         self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")
         self.link(ROOT / "tools/psync", local_bin / "presume")
+        self.link(ROOT / "tools/aresume", local_bin / "aresume")
+        self.link(ROOT / "tools/async", local_bin / "async")
         self.link(ROOT / "configs/presume.sh", home / ".config/agent-sync/presume.sh")
+        self.link(ROOT / "configs/aresume.sh", home / ".config/agent-sync/aresume.sh")
         shells = [home / ".bashrc"]
         if (home / ".zshrc").exists() or Path(os.environ.get("SHELL", "")).name == "zsh":
             shells.append(home / ".zshrc")
         for rc in shells:
-            self.append_lines(rc, [PRESUME_SOURCE], symlink_reason="source ~/.config/agent-sync/presume.sh manually")
+            self.append_lines(rc, [PRESUME_SOURCE, ARESUME_SOURCE],
+                              symlink_reason="source ~/.config/agent-sync/presume.sh and aresume.sh manually")
         self.link(ROOT / "tools/psync", local_bin / "psync", replace=home / ".agent-context/tools/psync")
         self.link(ROOT / "skills/pi-sync-setup", agent / "skills/pi-sync-setup",
                   replace=home / ".agent-context/skills/pi-sync-setup")

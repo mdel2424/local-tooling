@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Antigravity CLI session picker and workspace switcher (presume equivalent for agy)."""
+
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import unicodedata
+from urllib.parse import unquote, urlparse
+
+CANCELLED = 1
+UNAVAILABLE = 2
+COLUMN_GAP = "  "
+TAIL_READ_BYTES = 96 * 1024
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+TALKER_USER_RE = re.compile(r'^\[[^\]]+\]\s+user:\s*"(.*)"\s*$', re.MULTILINE)
+FRACTIONAL_TS_RE = re.compile(r"(\.\d{6})\d+")
+AUTOMATED_PREFIXES = (
+    "OPERATING MODE: Strict read-only peer partner",
+    "Delegated role:",
+    "You are a text-only peer consultant.",
+    "You are an independent senior engineer performing a blind",
+    "TASK: Independent Round-1 blind critique.",
+    "TASK: Independent Round-1 blind code review.",
+)
+AUTOMATED_MARKERS = (
+    "OPERATING MODE: Strict read-only peer partner.",
+    "Work in the supplied workspace. Leave committing, pushing, and dispatching other agents to the parent.",
+    "TASK: Independent Round-1 blind critique.",
+    "TASK: Independent Round-1 blind code review.",
+    "You are a text-only peer consultant. Work only from the question below.",
+)
+
+
+@dataclass(frozen=True)
+class AgySession:
+    session_id: str
+    cwd: str
+    workspace_label: str
+    title: str
+    last_message: str
+    worked_at: float
+    native_archived: bool = False
+    internal: bool = False
+    automated: bool = False
+    num_steps: int = 0
+
+
+def default_data_dir() -> Path:
+    env = os.environ.get("ANTIGRAVITY_CLI_DIR")
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".gemini" / "antigravity-cli").resolve()
+
+
+def default_archive_db() -> Path:
+    env = os.environ.get("ARESUME_ARCHIVE_DB")
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".config" / "agent-sync" / "aresume-archive.sqlite3").resolve()
+
+
+def clean_line(text: str | None, limit: int = 240) -> str:
+    if not text or not isinstance(text, str):
+        return ""
+    text = ANSI_RE.sub("", text)
+    text = "".join(ch if ch == "\n" or ch == "\t" or (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in text)
+    compact = " ".join(text.split())
+    if len(compact) > limit:
+        return compact[: limit - 1] + "…"
+    return compact
+
+
+def parse_timestamp(value: str | None) -> float:
+    if not value or not isinstance(value, str):
+        return 0.0
+    normalized = FRACTIONAL_TS_RE.sub(r"\1", value.strip())
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(normalized).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def decode_workspace_uri(uri: str | None) -> str:
+    if not uri or not isinstance(uri, str):
+        return ""
+    if uri.startswith("file://"):
+        parsed = urlparse(uri)
+        return unquote(parsed.path)
+    return uri
+
+
+def display_width(ch: str) -> int:
+    if unicodedata.category(ch) in {"Mn", "Me"}:
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+
+
+def fit_cell(text: str, width: int) -> str:
+    size = sum(map(display_width, text))
+    if size <= width:
+        return text + " " * (width - size)
+    if width <= 1:
+        return "…"[:width]
+    end, used = 0, 0
+    for ch in text:
+        step = display_width(ch)
+        if used + step > width - 1:
+            break
+        used += step
+        end += 1
+    return text[:end] + "…" + " " * (width - used - 1)
+
+
+def table_widths(columns: int) -> tuple[int, int, int, int]:
+    usable = max(4, columns - 5 - 3 * len(COLUMN_GAP))
+    clock = min(10, max(1, usable // 4))
+    workspace = min(24, max(1, (usable - clock) // 4))
+    remaining = usable - clock - workspace
+    title = (remaining + 1) // 2
+    return workspace, title, remaining - title, clock
+
+
+def table_row(values: tuple[str, ...], widths: tuple[int, ...], *, style: bool = False) -> str:
+    cells = [fit_cell(text, width) for text, width in zip(values, widths)]
+    if style:
+        cells[0] = f"\x1b[1m{cells[0]}\x1b[0m"
+        cells[-1] = f"\x1b[2m{cells[-1]}\x1b[0m"
+    return COLUMN_GAP.join(cells)
+
+
+def relative_age(activity: float, now: float) -> str:
+    if not activity:
+        return "—"
+    minutes = int(max(0, now - activity) // 60)
+    if not minutes:
+        return "just now"
+    if minutes < 60:
+        return f"{minutes}m ago"
+    if minutes < 24 * 60:
+        return f"{minutes // 60}h ago"
+    if minutes < 30 * 24 * 60:
+        return f"{minutes // (24 * 60)}d ago"
+    return datetime.fromtimestamp(activity).strftime("%Y-%m-%d")
+
+
+def extract_user_text(raw_content: str) -> str:
+    if not raw_content:
+        return ""
+    if "<talker_agent_context>" in raw_content:
+        matches = TALKER_USER_RE.findall(raw_content)
+        if matches:
+            return clean_line(matches[-1])
+    match = USER_REQUEST_RE.search(raw_content)
+    if match:
+        inner = match.group(1)
+        if "<talker_agent_context>" in inner:
+            matches = TALKER_USER_RE.findall(inner)
+            if matches:
+                return clean_line(matches[-1])
+        return clean_line(inner)
+    return clean_line(raw_content)
+
+
+def first_user_message_from_transcript(transcript_path: Path) -> str:
+    try:
+        with transcript_path.open("rb") as f:
+            for _ in range(15):
+                raw = f.readline(65536)
+                if not raw:
+                    break
+                if b'"USER_INPUT"' not in raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                if entry.get("type") == "USER_INPUT" and entry.get("source") in (None, "USER_EXPLICIT"):
+                    return extract_user_text(entry.get("content", ""))
+    except OSError:
+        return ""
+    return ""
+
+
+def is_automated_session(cwd: str, title: str, preview: str, first_user: str = "") -> bool:
+    if cwd.startswith("/tmp/") or cwd.startswith("/var/tmp/"):
+        return True
+    for text in (preview, title, first_user):
+        if not text:
+            continue
+        if any(text.startswith(prefix) for prefix in AUTOMATED_PREFIXES):
+            return True
+        if any(marker in text for marker in AUTOMATED_MARKERS):
+            return True
+    return False
+
+
+def last_user_message_from_transcript(transcript_path: Path) -> str:
+    try:
+        size = transcript_path.stat().st_size
+        if size <= 0:
+            return ""
+        with transcript_path.open("rb") as f:
+            if size > TAIL_READ_BYTES:
+                f.seek(size - TAIL_READ_BYTES)
+                f.readline()  # discard partial first line
+            chunk = f.read()
+    except OSError:
+        return ""
+
+    for raw in reversed(chunk.splitlines()):
+        if b'"USER_INPUT"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if entry.get("type") == "USER_INPUT" and entry.get("source") in (None, "USER_EXPLICIT"):
+            text = extract_user_text(entry.get("content", ""))
+            if text:
+                return text
+    return ""
+
+
+def make_workspace_labels(cwds: list[str]) -> dict[str, str]:
+    by_base: dict[str, set[str]] = {}
+    for cwd in cwds:
+        base = Path(cwd).name or "/" if cwd else "(no workspace)"
+        by_base.setdefault(base, set()).add(cwd)
+    labels: dict[str, str] = {}
+    for cwd in cwds:
+        if not cwd:
+            labels[cwd] = "(no workspace)"
+            continue
+        p = Path(cwd)
+        base = p.name or "/"
+        if len(by_base.get(base, set())) > 1 and p.parent.name:
+            labels[cwd] = f"{p.parent.name}/{base}"
+        else:
+            labels[cwd] = base
+    return labels
+
+
+def load_sessions(
+    data_dir: Path,
+    *,
+    current_cwd: str | None = None,
+    include_internal: bool = False,
+) -> list[AgySession]:
+    meta_path = data_dir / "cache" / "conversation_metadata.json"
+    last_path = data_dir / "cache" / "last_conversations.json"
+    brain_dir = data_dir / "brain"
+
+    raw_convs: dict[str, dict] = {}
+    if meta_path.is_file():
+        try:
+            payload = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(payload, dict) and isinstance(payload.get("conversations"), dict):
+                raw_convs = payload["conversations"]
+        except (OSError, ValueError):
+            raw_convs = {}
+
+    # Track fallback workspace mapping from last_conversations.json for brand-new or uncached IDs.
+    id_to_last_cwd: dict[str, str] = {}
+    if last_path.is_file():
+        try:
+            last_map = json.loads(last_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(last_map, dict):
+                for ws, cid in last_map.items():
+                    if isinstance(ws, str) and isinstance(cid, str) and ws.startswith("/"):
+                        id_to_last_cwd[cid] = ws
+        except (OSError, ValueError):
+            pass
+
+    entries: list[tuple[str, str, str, str, float, bool, bool, bool, int]] = []
+    seen_ids: set[str] = set()
+
+    for key, rec in raw_convs.items():
+        if not isinstance(rec, dict):
+            continue
+        summary = rec.get("summary") or {}
+        if not isinstance(summary, dict):
+            continue
+        cid = summary.get("ID") or key
+        if not isinstance(cid, str) or not cid:
+            continue
+        seen_ids.add(cid)
+
+        internal = bool(rec.get("is_internal") or summary.get("Internal"))
+        if internal and not include_internal:
+            continue
+
+        uris = summary.get("WorkspaceURIs") or []
+        cwd = decode_workspace_uri(uris[0]) if isinstance(uris, list) and uris else ""
+        if not cwd:
+            cwd = id_to_last_cwd.get(cid, "")
+
+        if current_cwd is not None:
+            if not cwd or os.path.realpath(cwd) != current_cwd:
+                continue
+
+        title = clean_line(summary.get("Title"))
+        preview = clean_line(summary.get("Preview"))
+        transcript = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        first_user = ""
+        if not preview and transcript.is_file():
+            first_user = first_user_message_from_transcript(transcript)
+        automated = is_automated_session(cwd, title, preview, first_user)
+        worked_at = max(
+            parse_timestamp(summary.get("UpdatedAt")),
+            parse_timestamp(rec.get("last_modified_time")),
+        )
+        if not worked_at and transcript.is_file():
+            try:
+                worked_at = transcript.stat().st_mtime
+            except OSError:
+                pass
+        last_msg = last_user_message_from_transcript(transcript) or preview or first_user
+        if not title:
+            title = preview or first_user or f"Session {cid[:8]}"
+
+        entries.append((
+            cid,
+            cwd,
+            title,
+            last_msg,
+            worked_at,
+            bool(summary.get("Archived")),
+            internal,
+            automated,
+            int(summary.get("NumSteps") or 0),
+        ))
+
+    # Include any conversation referenced by last_conversations.json not yet in metadata cache.
+    for cid, cwd in id_to_last_cwd.items():
+        if cid in seen_ids:
+            continue
+        if current_cwd is not None and os.path.realpath(cwd) != current_cwd:
+            continue
+        transcript = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        worked_at = 0.0
+        if transcript.is_file():
+            try:
+                worked_at = transcript.stat().st_mtime
+            except OSError:
+                pass
+        first_user = first_user_message_from_transcript(transcript) if transcript.is_file() else ""
+        last_msg = last_user_message_from_transcript(transcript) or first_user
+        title = last_msg or f"Session {cid[:8]}"
+        automated = is_automated_session(cwd, title, first_user, first_user)
+        entries.append((cid, cwd, title, last_msg, worked_at, False, False, automated, 0))
+
+    labels = make_workspace_labels([e[1] for e in entries])
+    sessions = [
+        AgySession(
+            session_id=cid,
+            cwd=cwd,
+            workspace_label=labels.get(cwd, Path(cwd).name or "/"),
+            title=title,
+            last_message=last_msg,
+            worked_at=worked_at,
+            native_archived=native_archived,
+            internal=internal,
+            automated=automated,
+            num_steps=num_steps,
+        )
+        for cid, cwd, title, last_msg, worked_at, native_archived, internal, automated, num_steps in entries
+    ]
+    sessions.sort(key=lambda s: (-s.worked_at, s.workspace_label.casefold(), s.session_id))
+    return sessions
+
+
+def archive_state(db_path: Path, *, change: tuple[str, bool] | None = None) -> set[str]:
+    if db_path.is_symlink() or (db_path.exists() and not db_path.is_file()):
+        raise ValueError(f"Archive path must be a regular file: {db_path}")
+    if not db_path.exists():
+        if change is None:
+            return set()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        db_path.touch(mode=0o600, exist_ok=True)
+
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS archived ("
+            "conversation_id TEXT PRIMARY KEY, "
+            "archived INTEGER NOT NULL, "
+            "updated_at REAL NOT NULL, "
+            "version INTEGER NOT NULL DEFAULT 1)"
+        )
+        cols = {row[1] for row in db.execute("PRAGMA table_info(archived)").fetchall()}
+        if "version" not in cols:
+            db.execute("ALTER TABLE archived ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+        if change is not None:
+            cid, hidden = change
+            row = db.execute("SELECT version FROM archived WHERE conversation_id = ?", (cid,)).fetchone()
+            next_ver = (int(row[0]) + 1) if row else 1
+            db.execute(
+                "INSERT OR REPLACE INTO archived (conversation_id, archived, updated_at, version) VALUES (?, ?, ?, ?)",
+                (cid, int(hidden), time.time(), next_ver),
+            )
+        rows = db.execute("SELECT conversation_id FROM archived WHERE archived = 1").fetchall()
+        return {row[0] for row in rows}
+
+
+def picker_rows(sessions: list[AgySession], now: float, widths: tuple[int, int, int, int]):
+    for idx, session in enumerate(sessions):
+        ago = relative_age(session.worked_at, now)
+        row = table_row(
+            (session.workspace_label, session.title or "—", session.last_message or "—", ago),
+            widths,
+            style=True,
+        )
+        short_id = session.session_id[:8]
+        cwd_display = session.cwd or "(no workspace)"
+        preview = f"{cwd_display}  [{short_id}]\n{session.title}\n{session.last_message}"
+        yield f"{idx}\t{row}\t{preview}\0".encode("utf-8")
+
+
+def choose(
+    sessions: list[AgySession],
+    *,
+    archived: bool,
+    include_tmp: bool,
+    query: str,
+    notice: str,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        columns = os.get_terminal_size(sys.stderr.fileno()).columns or 80
+    except OSError:
+        columns = 80
+    widths = table_widths(columns)
+    first_col = "ARCHIVE" if archived else "ALL WORKSPACES" if include_tmp else "WORKSPACE"
+    labels = table_row((first_col, "TITLE", "LAST MESSAGE", "WORKED ON"), widths)
+    kind = "archived" if archived else "all" if include_tmp else "active"
+    prompt = "Find agy session" if kind == "active" else f"Find {kind} agy session"
+    empty = f"No {kind} Antigravity sessions.\n" if not sessions else ""
+    if archived:
+        keys = "Enter open  ·  Ctrl+X restore  ·  Alt+A active  ·  Alt+T toggle partner/tmp  ·  Esc cancel"
+    else:
+        keys = "Enter open  ·  Ctrl+X archive  ·  Alt+A archive view  ·  Alt+T toggle partner/tmp  ·  Esc cancel"
+    env = {k: v for k, v in os.environ.items() if k not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}}
+    return subprocess.run(
+        [
+            "fzf",
+            "--read0",
+            "--print0",
+            "--ansi",
+            "--delimiter=\t",
+            "--with-nth=2",
+            "--no-sort",
+            "--layout=reverse",
+            "--no-hscroll",
+            "--margin=0,1",
+            "--info=inline",
+            "--ellipsis=…",
+            "--pointer=▸",
+            "--preview=printf '%s\\n' {3}",
+            "--preview-window=down:3:wrap",
+            "--preview-label= Session ",
+            "--expect=ctrl-x,alt-a,alt-t",
+            "--print-query",
+            f"--query={query}",
+            f"--prompt={prompt} › ",
+            f"--header={notice}{empty}{keys}\n{labels}",
+        ],
+        input=b"".join(picker_rows(sessions, time.time(), widths)),
+        stdout=subprocess.PIPE,
+        env=env,
+    )
+
+
+def select_session(
+    all_sessions: list[AgySession],
+    db_path: Path,
+    *,
+    archived: bool = False,
+    include_tmp: bool = False,
+) -> AgySession | None:
+    hidden = archive_state(db_path)
+    query = ""
+    notice = ""
+    while True:
+        visible = []
+        for s in all_sessions:
+            if s.automated and not include_tmp:
+                continue
+            is_archived = s.native_archived or (s.session_id in hidden)
+            if is_archived == archived:
+                visible.append(s)
+
+        try:
+            result = choose(visible, archived=archived, include_tmp=include_tmp, query=query, notice=notice)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"aresume: failed to launch fzf: {exc}", file=sys.stderr)
+            return None
+
+        fields = result.stdout.split(b"\0", 3)
+        if result.returncode in (0, 1) and len(fields) >= 3:
+            if fields[1] == b"alt-a":
+                archived = not archived
+                query = os.fsdecode(fields[0])
+                notice = ""
+                continue
+            if fields[1] == b"alt-t":
+                include_tmp = not include_tmp
+                query = os.fsdecode(fields[0])
+                notice = "Showing partner/tmp sessions too. " if include_tmp else "Hiding partner/tmp sessions. "
+                continue
+
+        if result.returncode in (1, 130, -2):
+            return None
+        if result.returncode != 0 or len(fields) < 3 or fields[1] not in (b"", b"ctrl-x"):
+            return None
+
+        search, key, row = fields[:3]
+        match = re.match(rb"(0|[1-9][0-9]{0,9})\t", row)
+        if not match or (index := int(match[1])) >= len(visible):
+            return None
+        selected = visible[index]
+        if not key:
+            return selected
+
+        # Ctrl+X: toggle local archive flag
+        if archived and selected.native_archived and selected.session_id not in hidden:
+            notice = "Archived natively in Antigravity (unarchive inside agy). "
+            query = os.fsdecode(search)
+            continue
+        hidden = archive_state(db_path, change=(selected.session_id, not archived))
+        notice = "Restored. " if archived else "Archived. "
+        query = os.fsdecode(search)
+
+
+def print_list(sessions: list[AgySession], hidden: set[str], *, archived: bool, include_tmp: bool) -> None:
+    now = time.time()
+    rows = [
+        s
+        for s in sessions
+        if (include_tmp or not s.automated) and ((s.native_archived or s.session_id in hidden) == archived)
+    ]
+    if not rows:
+        print("No matching Antigravity sessions.")
+        return
+    for s in rows:
+        ago = relative_age(s.worked_at, now)
+        print(f"{s.session_id[:8]}  {ago:<10}  {s.workspace_label:<22}  {s.title}  ({s.cwd})")
+
+
+def split_args(argv: list[str]) -> tuple[dict, list[str]]:
+    opts: dict = {
+        "cwd_only": False,
+        "archived": False,
+        "all": False,
+        "include_internal": False,
+        "list": False,
+        "help": False,
+        "data_dir": None,
+        "archive_db": None,
+    }
+    passthrough: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            passthrough.extend(argv[i + 1 :])
+            break
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+        elif arg == "--cwd-only":
+            opts["cwd_only"] = True
+        elif arg == "--archived":
+            opts["archived"] = True
+        elif arg == "--all":
+            opts["all"] = True
+        elif arg == "--include-internal":
+            opts["include_internal"] = True
+        elif arg == "--list":
+            opts["list"] = True
+        elif arg == "--data-dir" and i + 1 < len(argv):
+            i += 1
+            opts["data_dir"] = Path(argv[i]).expanduser().resolve()
+        elif arg == "--archive-db" and i + 1 < len(argv):
+            i += 1
+            opts["archive_db"] = Path(argv[i]).expanduser().resolve()
+        else:
+            passthrough.append(arg)
+        i += 1
+    return opts, passthrough
+
+
+def usage() -> str:
+    return (
+        "Usage: aresume [options] [-- agy-args...]\n\n"
+        "Pick and resume any Antigravity CLI session across workspaces, syncing your shell CWD.\n\n"
+        "Options:\n"
+        "  --cwd-only          Only show sessions for the current working directory\n"
+        "  --archived          Start in the archived sessions view\n"
+        "  --all               Include partner-mcp and /tmp automated sessions\n"
+        "  --include-internal  Include internal subagent sessions\n"
+        "  --list              Print matching sessions non-interactively and exit\n"
+        "  --data-dir PATH     Override ~/.gemini/antigravity-cli directory\n"
+        "  --archive-db PATH   Override local archive SQLite path\n"
+        "  -h, --help          Show this help message\n\n"
+        "Any other arguments (e.g. --mode plan, --model ...) are forwarded to `agy --resume <id>`.\n"
+    )
+
+
+def find_agy_binary() -> str | None:
+    return shutil.which("agy") or (
+        str(Path.home() / ".local/bin/agy") if (Path.home() / ".local/bin/agy").is_file() else None
+    )
+
+
+def write_cwd_handoff(target_cwd: str) -> None:
+    handoff_file = os.environ.get("ARESUME_CWD_FILE")
+    if not handoff_file or not target_cwd.startswith("/") or "\0" in target_cwd:
+        return
+    Path(handoff_file).write_bytes(os.fsencode(target_cwd) + b"\0")
+
+
+def latest_human_session_for_cwd(
+    data_dir: Path,
+    cwd: str,
+    db_path: Path | None = None,
+) -> AgySession | None:
+    target = os.path.realpath(cwd)
+    hidden = archive_state(db_path) if db_path is not None else set()
+    sessions = load_sessions(data_dir, current_cwd=target, include_internal=False)
+    for session in sessions:
+        if session.automated or session.native_archived or session.session_id in hidden:
+            continue
+        return session
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    opts, extra_args = split_args(sys.argv[1:] if argv is None else argv)
+    if opts["help"]:
+        print(usage(), end="")
+        return 0
+
+    data_dir = opts["data_dir"] or default_data_dir()
+    db_path = opts["archive_db"] or default_archive_db()
+    current_cwd = os.path.realpath(os.getcwd()) if opts["cwd_only"] else None
+
+    try:
+        sessions = load_sessions(
+            data_dir,
+            current_cwd=current_cwd,
+            include_internal=opts["include_internal"],
+        )
+        if opts["list"]:
+            print_list(sessions, archive_state(db_path), archived=opts["archived"], include_tmp=opts["all"])
+            return 0
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"aresume: {exc}", file=sys.stderr)
+        return 1
+
+    if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+        print("aresume: interactive terminal required (use --list for non-interactive output).", file=sys.stderr)
+        return 1
+    if not shutil.which("fzf"):
+        print("aresume: fzf is required for the interactive picker.", file=sys.stderr)
+        return UNAVAILABLE
+
+    selected = select_session(sessions, db_path, archived=opts["archived"], include_tmp=opts["all"])
+    if selected is None:
+        return 0
+
+    agy_bin = find_agy_binary()
+    if not agy_bin:
+        print("aresume: could not find `agy` on PATH.", file=sys.stderr)
+        return 1
+
+    target_cwd = selected.cwd
+    if target_cwd and Path(target_cwd).is_dir():
+        os.chdir(target_cwd)
+        write_cwd_handoff(target_cwd)
+    elif target_cwd:
+        print(f"aresume: workspace no longer exists ({target_cwd}); launching in current directory.", file=sys.stderr)
+
+    cmd = [agy_bin, "--resume", selected.session_id, *extra_args]
+    os.execv(agy_bin, cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
