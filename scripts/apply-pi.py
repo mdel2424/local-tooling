@@ -10,6 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PRESUME_SOURCE = 'if [ -r "$HOME/.config/agent-sync/presume.sh" ]; then . "$HOME/.config/agent-sync/presume.sh"; fi'
 ARESUME_SOURCE = 'if [ -r "$HOME/.config/agent-sync/aresume.sh" ]; then . "$HOME/.config/agent-sync/aresume.sh"; fi'
+XRESUME_SOURCE = 'if [ -r "$HOME/.config/agent-sync/xresume.sh" ]; then . "$HOME/.config/agent-sync/xresume.sh"; fi'
 
 
 class Installer:
@@ -151,15 +152,17 @@ class Installer:
         self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")
         self.link(ROOT / "tools/psync", local_bin / "presume")
         self.link(ROOT / "tools/aresume", local_bin / "aresume")
+        self.link(ROOT / "tools/xresume", local_bin / "xresume")
         self.link(ROOT / "tools/async", local_bin / "async")
         self.link(ROOT / "configs/presume.sh", home / ".config/agent-sync/presume.sh")
         self.link(ROOT / "configs/aresume.sh", home / ".config/agent-sync/aresume.sh")
+        self.link(ROOT / "configs/xresume.sh", home / ".config/agent-sync/xresume.sh")
         shells = [home / ".bashrc"]
         if (home / ".zshrc").exists() or Path(os.environ.get("SHELL", "")).name == "zsh":
             shells.append(home / ".zshrc")
         for rc in shells:
-            self.append_lines(rc, [PRESUME_SOURCE, ARESUME_SOURCE],
-                              symlink_reason="source ~/.config/agent-sync/presume.sh and aresume.sh manually")
+            self.append_lines(rc, [PRESUME_SOURCE, ARESUME_SOURCE, XRESUME_SOURCE],
+                              symlink_reason="source ~/.config/agent-sync/{presume,aresume,xresume}.sh manually")
         self.link(ROOT / "tools/psync", local_bin / "psync", replace=home / ".agent-context/tools/psync")
         self.link(ROOT / "skills/pi-sync-setup", agent / "skills/pi-sync-setup",
                   replace=home / ".agent-context/skills/pi-sync-setup")

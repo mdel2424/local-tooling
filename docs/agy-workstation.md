@@ -19,6 +19,7 @@ This guide covers the Antigravity CLI (`agy`) workflows bridged from the Pi setu
 
 | Command | What it does |
 |---|---|
+| `xresume` | Unified cross-workspace picker: starts on **Pi**, press `→` to switch to **Antigravity** (`←` back to Pi, preserving your search query) |
 | `agy` | Start Antigravity in the current directory (pulls before opening and pushes on exit when `async` is configured) |
 | `agy -c` | Pull via `async` (if configured) and resume the latest **human interactive** Antigravity session in this directory, skipping Pi-delegated/worker/read-only/consult sessions |
 | `aresume` | Search all human interactive Antigravity sessions across workspaces (`WORKSPACE · TITLE · LAST MESSAGE · WORKED ON`), `cd` into the chosen workspace, and resume |

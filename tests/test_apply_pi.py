@@ -57,6 +57,7 @@ class PiInstallTests(unittest.TestCase):
         for name in ("pi", "psync", "presume"):
             self.assertEqual((self.bin / name).resolve(), ROOT / "tools/psync")
         self.assertEqual((self.bin / "aresume").resolve(), ROOT / "tools/aresume")
+        self.assertEqual((self.bin / "xresume").resolve(), ROOT / "tools/xresume")
         self.assertEqual((self.bin / "async").resolve(), ROOT / "tools/async")
         self.assertEqual((self.bin / "agy-title.py").resolve(), ROOT / "bin/agy-title.py")
         self.assertEqual((self.home / ".gemini/config/skills/pi-context-bridge").resolve(), ROOT / "skills/pi-context-bridge")
@@ -68,11 +69,13 @@ class PiInstallTests(unittest.TestCase):
         self.assertTrue(inputrc.read_text().startswith("set bell-style none\n"))
         self.assertEqual((self.home / ".config/agent-sync/presume.sh").resolve(), ROOT / "configs/presume.sh")
         self.assertEqual((self.home / ".config/agent-sync/aresume.sh").resolve(), ROOT / "configs/aresume.sh")
+        self.assertEqual((self.home / ".config/agent-sync/xresume.sh").resolve(), ROOT / "configs/xresume.sh")
         for name in (".bashrc", ".zshrc"):
             rc = (self.home / name).read_text()
             self.assertTrue(rc.startswith("# existing shell config\n"))
             self.assertIn('. "$HOME/.config/agent-sync/presume.sh"', rc)
             self.assertIn('. "$HOME/.config/agent-sync/aresume.sh"', rc)
+            self.assertIn('. "$HOME/.config/agent-sync/xresume.sh"', rc)
         self.assertEqual(json.loads(cfg.read_text()), {
             **defaults, "defaultThinkingLevel": "high", "showHardwareCursor": True,
             "terminal": {"trueColor": False},

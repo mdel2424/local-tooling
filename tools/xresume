@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Unified session picker for Pi (default) and Antigravity (Right arrow to switch)."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import pi_session_archive as pi_archive
+import pi_session_picker as pi_picker
+
+CANCELLED = 1
+UNAVAILABLE = 2
+
+
+def load_tool_module(name: str, filename: str):
+    path = TOOLS_DIR / filename
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def pi_sessions_root() -> Path:
+    agent = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser().resolve()
+    return agent / "sessions"
+
+
+def tab_bar(harness: str) -> str:
+    if harness == "pi":
+        return "\x1b[1;7m Pi \x1b[0m  \x1b[2mAntigravity\x1b[0m   \x1b[2m(→ Antigravity)\x1b[0m"
+    return "\x1b[2mPi\x1b[0m  \x1b[1;7m Antigravity \x1b[0m   \x1b[2m(← Pi)\x1b[0m"
+
+
+def choose_pi(sessions, *, archived: bool, codex: bool, query: str, notice: str) -> subprocess.CompletedProcess[bytes]:
+    try:
+        columns = os.get_terminal_size(sys.stderr.fileno()).columns or 80
+    except OSError:
+        columns = 80
+    widths = pi_picker.table_widths(columns)
+    labels = pi_picker.table_row(
+        ("CODEX SESSION", "SUMMARY", "LAST MESSAGE", "WORKED ON") if codex else (
+            ("ARCHIVE", "SUMMARY", "LAST MESSAGE", "WORKED ON") if archived else pi_picker.PICKER_LABELS
+        ),
+        widths,
+    )
+    kind = "Codex" if codex else "archived" if archived else "active"
+    prompt = "Pi session" if kind == "active" else f"Pi {kind}"
+    empty = f"No {kind} Pi sessions.\n" if not sessions else ""
+    if codex:
+        keys = "Enter handoff  ·  → Antigravity  ·  Alt+C back  ·  Alt+A archive  ·  Esc cancel"
+    elif archived:
+        keys = "Enter open  ·  → Antigravity  ·  Ctrl+X restore  ·  Alt+A active  ·  Alt+C Codex  ·  Esc cancel"
+    else:
+        keys = "Enter open  ·  → Antigravity  ·  Ctrl+X archive  ·  Alt+A archive  ·  Alt+C Codex  ·  Esc cancel"
+    env = {k: v for k, v in os.environ.items() if k not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}}
+    expect = "right,alt-a,alt-c" if codex else "right,ctrl-x,alt-a,alt-c"
+    return subprocess.run(
+        [
+            "fzf", "--read0", "--print0", "--ansi", "--delimiter=\t", "--with-nth=2", "--no-sort",
+            "--layout=reverse", "--no-hscroll", "--margin=0,1", "--info=inline", "--ellipsis=…", "--pointer=▸",
+            "--preview=printf '%s\\n' {3}", "--preview-window=down:3:wrap", "--preview-label= Summary ",
+            f"--expect={expect}",
+            "--print-query", f"--query={query}", f"--prompt={prompt} › ",
+            f"--header={tab_bar('pi')}\n{notice}{empty}{keys}\n{labels}",
+        ],
+        input=b"".join(pi_picker.picker_rows(sessions, time.time(), widths, mixed=archived and not codex)),
+        stdout=subprocess.PIPE,
+        env=env,
+    )
+
+
+def choose_agy(aresume_mod, sessions, *, archived: bool, include_tmp: bool, query: str, notice: str) -> subprocess.CompletedProcess[bytes]:
+    try:
+        columns = os.get_terminal_size(sys.stderr.fileno()).columns or 80
+    except OSError:
+        columns = 80
+    widths = aresume_mod.table_widths(columns)
+    first_col = "ARCHIVE" if archived else "ALL WORKSPACES" if include_tmp else "WORKSPACE"
+    labels = aresume_mod.table_row((first_col, "TITLE", "LAST MESSAGE", "WORKED ON"), widths)
+    kind = "archived" if archived else "all" if include_tmp else "active"
+    prompt = "Antigravity" if kind == "active" else f"Antigravity {kind}"
+    empty = f"No {kind} Antigravity sessions.\n" if not sessions else ""
+    if archived:
+        keys = "Enter open  ·  ← Pi  ·  Ctrl+X restore  ·  Alt+A active  ·  Alt+T partner/tmp  ·  Esc cancel"
+    else:
+        keys = "Enter open  ·  ← Pi  ·  Ctrl+X archive  ·  Alt+A archive  ·  Alt+T partner/tmp  ·  Esc cancel"
+    env = {k: v for k, v in os.environ.items() if k not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}}
+    return subprocess.run(
+        [
+            "fzf", "--read0", "--print0", "--ansi", "--delimiter=\t", "--with-nth=2", "--no-sort",
+            "--layout=reverse", "--no-hscroll", "--margin=0,1", "--info=inline", "--ellipsis=…", "--pointer=▸",
+            "--preview=printf '%s\\n' {3}", "--preview-window=down:3:wrap", "--preview-label= Session ",
+            "--expect=left,ctrl-x,alt-a,alt-t",
+            "--print-query", f"--query={query}", f"--prompt={prompt} › ",
+            f"--header={tab_bar('agy')}\n{notice}{empty}{keys}\n{labels}",
+        ],
+        input=b"".join(aresume_mod.picker_rows(sessions, time.time(), widths)),
+        stdout=subprocess.PIPE,
+        env=env,
+    )
+
+
+def sync_pi_archive_if_configured(pi_root: Path) -> None:
+    if not (pi_root / ".git").exists() or os.environ.get("PSYNC_DISABLE"):
+        return
+    psync = TOOLS_DIR / "psync"
+    if psync.is_file():
+        subprocess.run([sys.executable, str(psync), "archive-sync"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def pull_pi_best_effort(pi_root: Path) -> None:
+    if not (pi_root / ".git").exists() or os.environ.get("PSYNC_DISABLE"):
+        return
+    psync = TOOLS_DIR / "psync"
+    if psync.is_file():
+        subprocess.run([sys.executable, str(psync), "pull"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def select_unified(
+    *,
+    pi_root: Path,
+    agy_data_dir: Path,
+    agy_archive_db: Path,
+    aresume_mod,
+    async_sync=None,
+    start_harness: str = "pi",
+    cwd_only: bool = False,
+    archived: bool = False,
+    codex: bool = False,
+    include_tmp: bool = False,
+    include_internal: bool = False,
+):
+    current = os.path.realpath(os.getcwd()) if cwd_only else None
+    harness = start_harness
+    pi_archived = archived if harness == "pi" else False
+    pi_codex = codex if harness == "pi" else False
+    agy_archived = archived if harness == "agy" else False
+    agy_tmp = include_tmp
+
+    pi_loaded = False
+    pi_all = []
+    pi_keys = {}
+    pi_hidden: set[str] = set()
+    pi_codex_catalog = None
+    pi_archive_dirty = False
+
+    agy_loaded = False
+    agy_all = []
+    agy_hidden: set[str] = set()
+    agy_archive_dirty = False
+
+    query = ""
+    notice = ""
+
+    def ensure_pi():
+        nonlocal pi_loaded, pi_all, pi_keys, pi_hidden
+        if pi_loaded:
+            return
+        pull_pi_best_effort(pi_root)
+        pi_all = pi_picker.list_sessions(pi_root, current) if pi_root.is_dir() else []
+        pi_keys = {item.path: pi_archive.session_key(item.path.name) for item in pi_all}
+        pi_hidden = pi_picker.archive_state(pi_root) if pi_root.parent.is_dir() else set()
+        pi_loaded = True
+
+    def ensure_agy():
+        nonlocal agy_loaded, agy_all, agy_hidden
+        if agy_loaded:
+            return
+        if async_sync is not None:
+            async_sync.pull_best_effort()
+        agy_all = aresume_mod.load_sessions(agy_data_dir, current_cwd=current, include_internal=include_internal)
+        agy_hidden = aresume_mod.archive_state(agy_archive_db)
+        agy_loaded = True
+
+    def flush_archives():
+        if pi_archive_dirty:
+            sync_pi_archive_if_configured(pi_root)
+        if agy_archive_dirty and async_sync is not None and async_sync.gitdir.exists():
+            try:
+                with async_sync.lock("git"):
+                    async_sync.sync_archive_branch([s.session_id for s in agy_all if not s.automated], push=True)
+            except Exception:
+                pass
+
+    while True:
+        if harness == "pi":
+            ensure_pi()
+            if (pi_archived or pi_codex) and pi_codex_catalog is None:
+                pi_codex_catalog = pi_picker.codex_sessions(current)
+            pi_rows = [item for item in pi_all if (pi_keys[item.path] in pi_hidden) == pi_archived]
+            if pi_codex:
+                visible = pi_codex_catalog or []
+            elif pi_archived:
+                visible = sorted([*pi_rows, *(pi_codex_catalog or [])], key=lambda item: (-item.worked_at, item.name.casefold()))
+            else:
+                visible = pi_rows
+
+            try:
+                result = choose_pi(visible, archived=pi_archived, codex=pi_codex, query=query, notice=notice)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"xresume: failed to launch fzf: {exc}", file=sys.stderr)
+                flush_archives()
+                return None
+
+            fields = result.stdout.split(b"\0", 3)
+            if result.returncode in (0, 1) and len(fields) >= 3:
+                key = fields[1]
+                if key == b"right":
+                    harness = "agy"
+                    query = os.fsdecode(fields[0])
+                    notice = ""
+                    continue
+                if key == b"alt-c":
+                    pi_codex = not pi_codex
+                    query = notice = ""
+                    continue
+                if key == b"alt-a":
+                    pi_archived = True if pi_codex else not pi_archived
+                    pi_codex = False
+                    query = os.fsdecode(fields[0])
+                    notice = ""
+                    continue
+
+            if result.returncode in (1, 130, -2) or result.returncode != 0 or len(fields) < 3:
+                flush_archives()
+                return None
+
+            search, key, row = fields[:3]
+            match = re.match(rb"(0|[1-9][0-9]{0,9})\t", row)
+            if not match or (index := int(match[1])) >= len(visible):
+                flush_archives()
+                return None
+            selected = visible[index]
+            if not key:
+                flush_archives()
+                return ("pi", selected)
+            if key == b"ctrl-x":
+                if selected.codex:
+                    notice = "Codex rows are read-only.\n"
+                    query = os.fsdecode(search)
+                    continue
+                pi_hidden = pi_picker.archive_state(pi_root, change=(selected.path.name, not pi_archived))
+                pi_archive_dirty = True
+                notice = "Restored. " if pi_archived else "Archived. "
+                query = os.fsdecode(search)
+                continue
+        else:
+            ensure_agy()
+            visible = [
+                s for s in agy_all
+                if (agy_tmp or not s.automated) and ((s.native_archived or s.session_id in agy_hidden) == agy_archived)
+            ]
+            try:
+                result = choose_agy(aresume_mod, visible, archived=agy_archived, include_tmp=agy_tmp, query=query, notice=notice)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"xresume: failed to launch fzf: {exc}", file=sys.stderr)
+                flush_archives()
+                return None
+
+            fields = result.stdout.split(b"\0", 3)
+            if result.returncode in (0, 1) and len(fields) >= 3:
+                key = fields[1]
+                if key == b"left":
+                    harness = "pi"
+                    query = os.fsdecode(fields[0])
+                    notice = ""
+                    continue
+                if key == b"alt-a":
+                    agy_archived = not agy_archived
+                    query = os.fsdecode(fields[0])
+                    notice = ""
+                    continue
+                if key == b"alt-t":
+                    agy_tmp = not agy_tmp
+                    query = os.fsdecode(fields[0])
+                    notice = "Showing partner/tmp sessions too. " if agy_tmp else "Hiding partner/tmp sessions. "
+                    continue
+
+            if result.returncode in (1, 130, -2) or result.returncode != 0 or len(fields) < 3:
+                flush_archives()
+                return None
+
+            search, key, row = fields[:3]
+            match = re.match(rb"(0|[1-9][0-9]{0,9})\t", row)
+            if not match or (index := int(match[1])) >= len(visible):
+                flush_archives()
+                return None
+            selected = visible[index]
+            if not key:
+                flush_archives()
+                return ("agy", selected)
+            if key == b"ctrl-x":
+                if agy_archived and selected.native_archived and selected.session_id not in agy_hidden:
+                    notice = "Archived natively in Antigravity (unarchive inside agy). "
+                    query = os.fsdecode(search)
+                    continue
+                agy_hidden = aresume_mod.archive_state(agy_archive_db, change=(selected.session_id, not agy_archived))
+                agy_archive_dirty = True
+                notice = "Restored. " if agy_archived else "Archived. "
+                query = os.fsdecode(search)
+                continue
+
+
+def write_cwd_handoff(target_cwd: str) -> None:
+    for env_key in ("XRESUME_CWD_FILE", "ARESUME_CWD_FILE", "PSYNC_PRESUME_CWD_FILE"):
+        handoff_file = os.environ.get(env_key)
+        if handoff_file and target_cwd.startswith("/") and "\0" not in target_cwd:
+            Path(handoff_file).write_bytes(os.fsencode(target_cwd) + b"\0")
+
+
+def launch_pi_selection(selected, pi_root: Path, extra_args: list[str]) -> int:
+    psync = TOOLS_DIR / "psync"
+    if selected.codex:
+        handoff_bytes = pi_picker.codex_handoff(selected, pi_root=pi_root)
+        pi_bin = shutil.which("pi") or str(Path.home() / ".pi/agent/bin/pi")
+        with contextlib.ExitStack() as stack:
+            tf = stack.enter_context(tempfile.TemporaryFile())
+            tf.write(handoff_bytes)
+            tf.seek(0)
+            os.set_inheritable(tf.fileno(), True)
+            env = {**os.environ, "PSYNC_CODEX_HANDOFF_FD": str(tf.fileno())}
+            os.execve(pi_bin, [pi_bin, *extra_args], env)
+
+    target_cwd = selected.cwd
+    if target_cwd and Path(target_cwd).is_dir():
+        os.chdir(target_cwd)
+        write_cwd_handoff(target_cwd)
+    elif target_cwd:
+        print(f"xresume: workspace no longer exists ({target_cwd}); launching in current directory.", file=sys.stderr)
+
+    if psync.is_file() and not os.environ.get("PSYNC_DISABLE"):
+        os.execv(sys.executable, [sys.executable, str(psync), "pi", "--session", str(selected.path), *extra_args])
+    pi_bin = shutil.which("pi") or str(Path.home() / ".pi/agent/bin/pi")
+    os.execv(pi_bin, [pi_bin, "--session", str(selected.path), *extra_args])
+    return 0
+
+
+def launch_agy_selection(selected, aresume_mod, async_sync, extra_args: list[str]) -> int:
+    agy_bin = aresume_mod.find_agy_binary()
+    if not agy_bin:
+        print("xresume: could not find `agy` on PATH.", file=sys.stderr)
+        return 1
+
+    target_cwd = selected.cwd
+    if target_cwd and Path(target_cwd).is_dir():
+        os.chdir(target_cwd)
+        write_cwd_handoff(target_cwd)
+    elif target_cwd:
+        print(f"xresume: workspace no longer exists ({target_cwd}); launching in current directory.", file=sys.stderr)
+
+    cmd = [agy_bin, "--resume", selected.session_id, *extra_args]
+    if async_sync is None or not async_sync.gitdir.exists() or os.environ.get("AGYSYNC_DISABLE"):
+        os.execv(agy_bin, cmd)
+
+    with async_sync.lock("active"):
+        proc = subprocess.run(cmd)
+        rc = proc.returncode
+    async_sync.push_best_effort()
+    return rc
+
+
+def split_args(argv: list[str]) -> tuple[dict, list[str]]:
+    opts: dict = {
+        "harness": "pi",
+        "cwd_only": False,
+        "archived": False,
+        "codex": False,
+        "all": False,
+        "include_internal": False,
+        "list": False,
+        "help": False,
+    }
+    extra: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            extra.extend(argv[i + 1 :])
+            break
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+        elif arg in ("--agy", "--antigravity"):
+            opts["harness"] = "agy"
+        elif arg == "--pi":
+            opts["harness"] = "pi"
+        elif arg == "--cwd-only":
+            opts["cwd_only"] = True
+        elif arg == "--archived":
+            opts["archived"] = True
+        elif arg == "--codex":
+            opts["codex"] = True
+            opts["harness"] = "pi"
+        elif arg == "--all":
+            opts["all"] = True
+        elif arg == "--include-internal":
+            opts["include_internal"] = True
+        elif arg == "--list":
+            opts["list"] = True
+        else:
+            extra.append(arg)
+        i += 1
+    return opts, extra
+
+
+def usage() -> str:
+    return (
+        "Usage: xresume [options] [-- harness-args...]\n\n"
+        "Unified session picker for Pi (default) and Antigravity.\n"
+        "Press Right arrow (→) inside the picker to switch to Antigravity, Left arrow (←) for Pi.\n\n"
+        "Options:\n"
+        "  --pi                Start on the Pi tab (default)\n"
+        "  --agy               Start on the Antigravity tab\n"
+        "  --cwd-only          Only show sessions for the current working directory\n"
+        "  --archived          Start in the archived view\n"
+        "  --codex             Start in Pi's Codex handoff view\n"
+        "  --all               Include partner-mcp and /tmp sessions in the Antigravity tab\n"
+        "  --list              Print both Pi and Antigravity sessions non-interactively\n"
+        "  -h, --help          Show this help message\n"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    opts, extra_args = split_args(sys.argv[1:] if argv is None else argv)
+    if opts["help"]:
+        print(usage(), end="")
+        return 0
+
+    aresume_mod = load_tool_module("aresume_lib", "aresume")
+    async_mod = load_tool_module("async_lib", "async")
+    pi_root = pi_sessions_root()
+    agy_data_dir = aresume_mod.default_data_dir()
+    agy_archive_db = aresume_mod.default_archive_db()
+    async_sync = async_mod.AgySync(
+        data_dir=agy_data_dir,
+        repo_dir=async_mod.default_repo_dir(),
+        state_dir=async_mod.default_state_dir(),
+        archive_db=agy_archive_db,
+        aresume_mod=aresume_mod,
+    )
+
+    if opts["list"]:
+        current = os.path.realpath(os.getcwd()) if opts["cwd_only"] else None
+        print("=== Pi ===")
+        pi_items = pi_picker.list_sessions(pi_root, current) if pi_root.is_dir() else []
+        pi_hid = pi_picker.archive_state(pi_root) if pi_root.parent.is_dir() else set()
+        now = time.time()
+        for item in pi_items:
+            if (pi_archive.session_key(item.path.name) in pi_hid) != opts["archived"]:
+                continue
+            ago = pi_picker.relative_age(item.worked_at, now) if item.worked_at else "—"
+            print(f"{ago:<10}  {item.name:<22}  {item.summary or item.last_message or '—'}  ({item.cwd})")
+        print("\n=== Antigravity ===")
+        agy_items = aresume_mod.load_sessions(agy_data_dir, current_cwd=current, include_internal=opts["include_internal"])
+        aresume_mod.print_list(
+            agy_items,
+            aresume_mod.archive_state(agy_archive_db),
+            archived=opts["archived"],
+            include_tmp=opts["all"],
+        )
+        return 0
+
+    if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+        print("xresume: interactive terminal required (use --list for non-interactive output).", file=sys.stderr)
+        return 1
+    if not shutil.which("fzf"):
+        print("xresume: fzf is required for the interactive picker.", file=sys.stderr)
+        return UNAVAILABLE
+
+    try:
+        picked = select_unified(
+            pi_root=pi_root,
+            agy_data_dir=agy_data_dir,
+            agy_archive_db=agy_archive_db,
+            aresume_mod=aresume_mod,
+            async_sync=async_sync,
+            start_harness=opts["harness"],
+            cwd_only=opts["cwd_only"],
+            archived=opts["archived"],
+            codex=opts["codex"],
+            include_tmp=opts["all"],
+            include_internal=opts["include_internal"],
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"xresume: {exc}", file=sys.stderr)
+        return 1
+
+    if picked is None:
+        return 0
+
+    harness, selected = picked
+    if harness == "pi":
+        return launch_pi_selection(selected, pi_root, extra_args)
+    return launch_agy_selection(selected, aresume_mod, async_sync, extra_args)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
