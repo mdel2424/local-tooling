@@ -156,25 +156,37 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
 }
 
 export default function (pi: ExtensionAPI) {
+  let expandEdits = false;
+  let redraw: (() => void) | undefined;
+  pi.registerShortcut("ctrl+t", {
+    description: "Toggle edit panels",
+    handler: () => {
+      expandEdits = !expandEdits;
+      redraw?.();
+    },
+  });
   pi.registerToolRenderer((name, next) => {
     const native = next();
-    if (native?.renderShell === "self") return native;
+    const edit = name === "edit" || name === "write" || name === "apply_patch";
+    if (native?.renderShell === "self" && !edit) return native;
     return {
       renderShell: "self",
       renderCall(args, theme, ctx) {
-        if (ctx.expanded && native?.renderCall) {
+        const expanded = ctx.expanded || (edit && expandEdits);
+        if (expanded && native?.renderCall) {
           const lastComponent = ctx.lastComponent instanceof ToolRow ? undefined : ctx.lastComponent;
-          return native.renderCall(args, theme, { ...ctx, lastComponent });
+          return native.renderCall(args, theme, { ...ctx, expanded, lastComponent });
         }
         const detail = toolDetail(args);
         const title = theme.fg(ctx.isError ? "error" : "toolTitle", ctx.isError ? `${name} (failed)` : name);
         return new ToolRow(` ${theme.fg("borderMuted", "│")} ${title}${detail ? `  ${theme.fg("dim", detail)}` : ""}`);
       },
       renderResult(result, options, theme, ctx) {
-        if (!options.expanded) return empty;
+        const expanded = options.expanded || (edit && expandEdits);
+        if (!expanded) return empty;
         if (native?.renderResult) {
           const lastComponent = ctx.lastComponent === empty ? undefined : ctx.lastComponent;
-          return native.renderResult(result, options, theme, { ...ctx, lastComponent });
+          return native.renderResult(result, { ...options, expanded }, theme, { ...ctx, expanded, lastComponent });
         }
         const text = result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
         return new Text(stripTerminalSequences(text), 1, 0);
@@ -182,9 +194,12 @@ export default function (pi: ExtensionAPI) {
     };
   });
   pi.on("session_start", (_event, ctx) => {
-    if (ctx.mode === "tui") ctx.ui.setWidget("workstation-pinned-prompt", (tui, theme) => ({
-      ...empty,
-      dispose: pinPrompt(tui, theme),
-    }));
+    if (ctx.mode !== "tui") return;
+    expandEdits = false;
+    ctx.ui.setWidget("workstation-pinned-prompt", (tui, theme) => {
+      const unpin = pinPrompt(tui, theme);
+      redraw = () => { tui.invalidate(); tui.requestRender(); };
+      return { ...empty, dispose: () => { redraw = undefined; unpin(); } };
+    });
   });
 }
