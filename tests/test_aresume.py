@@ -374,6 +374,24 @@ sys.exit(42 if sys.argv[1] == 'fail' else 0)
             "agy(A Very Long Antigravity Ses…)",
         )
 
+    @unittest.skipUnless(shutil.which("kitty"), "needs kitty installed")
+    def test_kitty_agent_conf_when_focus_on_expression_parses_cleanly(self):
+        conf = ROOT / "configs" / "kitty-agent.conf"
+        code = (
+            "import re\n"
+            "from kitty.config import load_config\n"
+            "from kitty.search_query_parser import search\n"
+            f"opts = load_config({str(conf)!r})\n"
+            "assert opts.bell_on_tab == ''\n"
+            "km = opts.keyboard_modes[''].keymap\n"
+            "kd = next(v[0] for k, v in km.items() if k.mods == 4 and k.key == 100)\n"
+            "samples = {'agy': '/home/u/.local/bin/agy --resume x', 'pi': '/home/u/.pi/agent/bin/pi'}\n"
+            "matched = search(kd.options.when_focus_on, ('cmdline',), set(samples), "
+            "lambda k, v, c, _s=samples, _re=re: {n for n, val in _s.items() if _re.search(v, val)})\n"
+            "assert matched == {'agy'}, matched\n"
+        )
+        subprocess.run(["kitty", "+runpy", code], check=True, capture_output=True, text=True)
+
 
 if __name__ == "__main__":
     unittest.main()

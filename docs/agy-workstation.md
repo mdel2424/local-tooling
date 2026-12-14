@@ -53,7 +53,7 @@ If no human interactive session exists in a directory where only Pi workers ran,
 Antigravity protects `cli.exit` (`Ctrl+D`) from being disabled in `keybindings.json`. Instead, [kitty-agent.conf](../configs/kitty-agent.conf) maps `Ctrl+D` to Antigravity's native dictation shortcut (`F5`) **only when `agy` is the focused foreground process**:
 
 ```conf
-map --when-focus-on "cmdline:(^|/)agy($| )" ctrl+d send_key f5
+map --when-focus-on 'cmdline:"(^|/)agy($| )"' ctrl+d send_key f5
 ```
 
 Per-machine Antigravity UI settings (once per device):
