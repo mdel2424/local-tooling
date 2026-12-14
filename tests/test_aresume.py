@@ -346,6 +346,34 @@ sys.exit(42 if sys.argv[1] == 'fail' else 0)
         self.assertEqual([s.session_id for s in desktop_sessions], [human_id])
         self.assertEqual(self.mod.archive_state(desktop.archive_db), {human_id})
 
+    def test_agy_title_formats_idle_working_session_and_cwd(self):
+        title_script = ROOT / "bin" / "agy-title.py"
+
+        def run_title(payload: dict) -> str:
+            res = subprocess.run(
+                [sys.executable, str(title_script)],
+                input=json.dumps(payload),
+                capture_output=True, text=True, check=True,
+            )
+            return res.stdout.strip()
+
+        self.assertEqual(
+            run_title({"agent_state": "idle", "cwd": "/home/example/dev/local-tooling"}),
+            "agy(local-tooling)",
+        )
+        self.assertEqual(
+            run_title({"agent_state": "working", "cwd": "/home/example/dev/local-tooling"}),
+            "AGY(local-tooling)",
+        )
+        self.assertEqual(
+            run_title({"agent_state": "tool_use", "cwd": "/home/example/dev/local-tooling", "conversation_title": "Fix Layout"}),
+            "AGY(Fix Layout)",
+        )
+        self.assertEqual(
+            run_title({"agent_state": "idle", "cwd": "/home/example/dev/local-tooling", "conversation_title": "A Very Long Antigravity Session Name That Needs Trimming"}),
+            "agy(A Very Long Antigravity Ses…)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

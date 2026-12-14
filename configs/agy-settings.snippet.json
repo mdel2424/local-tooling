@@ -1,9 +1,14 @@
 {
+  "altScreenMode": "always",
   "notifications": true,
   "pickerGrouping": "grouped",
   "useTerminalCursor": true,
   "statusLine": {
     "type": "command",
     "command": "~/.local/bin/agy-statusline.py"
+  },
+  "title": {
+    "type": "command",
+    "command": "~/.local/bin/agy-title.py"
   }
 }

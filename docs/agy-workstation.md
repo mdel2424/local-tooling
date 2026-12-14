@@ -10,9 +10,10 @@ This guide covers the Antigravity CLI (`agy`) workflows bridged from the Pi setu
 | `pi -c` (pull + continue latest CWD session) | `agy -c` shell hook in `configs/aresume.sh` (pulls via `async` and skips Pi-delegated/worker sessions) |
 | `psync` (private Git session sync + archive branch) | `async` (`tools/async`, separate private repo at `~/.local/share/agysync/repo`) |
 | `Ctrl+D` Deepgram dictation (`better-pi-voice`) | Kitty conditional keymap `Ctrl+D → F5` (`configs/kitty-agent.conf`) + `/settings` → **Voice Mode** → **Dictate** |
-| `pi/quota-status.ts` footer | `bin/agy-statusline.py` (ctx bar, tokens, cost, quota, workspace, Git branch, model) |
-| `pi/turn-finished-ping.ts` & hardware cursor | `notifications: true`, `pickerGrouping: "grouped"`, `useTerminalCursor: true` in `configs/agy-settings.snippet.json` |
-| Shared Pi skills & context continuity | `skills/pi-context-bridge`, `skills/document-workflows`, `skills/deep-research`, `skills/pi-partner` |
+| `pi/quota-status.ts` footer & `π`/`Π` tab title | `bin/agy-statusline.py` + `bin/agy-title.py` (`agy(<session or cwd>)` idle, `AGY(<session or cwd>)` working) |
+| `pi/turn-finished-ping.ts`, fullscreen layout & hardware cursor | `altScreenMode: "always"`, `notifications: true`, `pickerGrouping: "grouped"`, `useTerminalCursor: true` in `configs/agy-settings.snippet.json` + uniform Kitty padding/margins in `configs/kitty-agent.conf` |
+| Pi `/reload` | `/reload` skill (`skills/reload`) — live-reloads Kitty (`SIGUSR1`) and validates `agy-statusline.py` & `agy-title.py` |
+| Shared Pi skills & context continuity | `skills/pi-context-bridge`, `skills/reload`, `skills/document-workflows`, `skills/deep-research`, `skills/pi-partner` |
 
 ## Daily commands
 
@@ -39,6 +40,12 @@ When Pi calls Antigravity via `partner-mcp` (`delegate_to_agy`, `ask_agy`, `crit
 - `partner-mcp` worker/delegation/read-only/blind-review prompts (`Delegated role: ...`, `OPERATING MODE: Strict read-only peer partner.`, `TASK: Independent Round-1 blind ...`, `You are a text-only peer consultant.`)
 
 If no human interactive session exists in a directory where only Pi workers ran, `agy -c` starts a fresh interactive session rather than dropping you into a Pi worker transcript.
+
+## Terminal layout, dynamic tabs, and `/reload`
+
+- **Preventing bottom-line creep:** `configs/agy-settings.snippet.json` sets `"altScreenMode": "always"` so Antigravity renders in the full alternate-screen viewport (anchoring the prompt and status line to the bottom edge instead of inline scrollback), while `configs/kitty-agent.conf` sets uniform `window_padding_width 4 8`, `window_margin_width 0`, `single_window_margin_width 0`, `placement_strategy top-left`, and clean zero-margin tab chrome.
+- **Dynamic tab titles (`bin/agy-title.py`):** Matches Pi's `π`/`Π` convention — displays `agy(<session title or cwd>)` when idle and `AGY(<session title or cwd>)` while `working`, `tool_use`, `thinking`, or `reviewing`.
+- **`/reload` skill (`skills/reload`):** Live-reloads Kitty (`SIGUSR1`) and validates `agy-statusline.py` and `agy-title.py` without quitting `agy`. Note that Antigravity CLI does not expose an in-process RPC to hot-reload its own startup-only `settings.json` (`altScreenMode`) or manual `keybindings.json` edits—for those, `/exit` + `agy -c` restarts cleanly back into the same session.
 
 ## Voice dictation (`Ctrl+D`) in Kitty
 
