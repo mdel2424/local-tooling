@@ -66,10 +66,12 @@ class PiInstallTests(unittest.TestCase):
             self.assertTrue(rc.startswith("# existing shell config\n"))
             self.assertIn('. "$HOME/.config/agent-sync/presume.sh"', rc)
         self.assertEqual(json.loads(cfg.read_text()), {
-            **defaults, "defaultThinkingLevel": "high", "hideThinkingBlock": True, "showHardwareCursor": True,
+            **defaults, "defaultThinkingLevel": "high", "showHardwareCursor": True,
             "terminal": {"trueColor": False},
         })
         keys = json.loads((self.agent / "keybindings.json").read_text())
+        self.assertEqual(keys["app.thinking.toggle"], [])
+        self.assertIn("ctrl+t", keys["app.tools.expand"])
         self.assertIn("pageUp", keys["tui.altScreen.previousPrompt"])
         self.assertIn("pageDown", keys["tui.altScreen.nextPrompt"])
         self.assertEqual((self.home / ".config/kitty/agent-palette.conf").resolve(), ROOT / "configs/kitty-agent.conf")

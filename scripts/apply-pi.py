@@ -120,9 +120,10 @@ class Installer:
         self.json_defaults(home / ".gemini/antigravity-cli/settings.json",
                            json.loads((ROOT / "configs/agy-settings.snippet.json").read_text()))
         self.json_defaults(agent / "settings.json", {
-            "defaultThinkingLevel": "high", "hideThinkingBlock": True, "showHardwareCursor": True,
+            "defaultThinkingLevel": "high", "showHardwareCursor": True,
         })
         self.json_defaults(agent / "keybindings.json", {
+            "app.thinking.toggle": [], "app.tools.expand": ["ctrl+t", "ctrl+o"],
             "tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"],
             "tui.altScreen.pageUp": ["alt+pageUp"], "tui.altScreen.pageDown": ["alt+pageDown"],
             "tui.altScreen.previousPrompt": ["pageUp", "ctrl+shift+up"],

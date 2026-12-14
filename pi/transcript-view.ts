@@ -102,9 +102,16 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
     if (!prompts.length || mounted.layoutRoot !== layout) return nativeJump?.call(tui, direction);
     const target = currentPrompt() + direction;
     const prompt = prompts[target];
-    if (!prompt) return;
-    // Several short prompts can share the last scroll offset. Keep the chosen one pinned.
-    viewport.scrollTo(prompt.row, { disableFollow: target !== prompts.length - 1 });
+    if (!prompt) {
+      if (direction === 1) {
+        clampedJump = undefined;
+        viewport.scrollToEnd();
+        tui.requestRender();
+      }
+      return;
+    }
+    // The last prompt is still a navigation stop; the following Page Down returns to live output.
+    viewport.scrollTo(prompt.row, { disableFollow: true });
     clampedJump = !viewport.isFollowingEnd && viewport.scrollTop < prompt.row
       ? { index: target, component: prompt.component, top: viewport.scrollTop, height: viewport.viewportHeight }
       : undefined;
@@ -112,8 +119,10 @@ function pinPrompt(tui: TUI, theme: Theme): () => void {
   };
   const sync = (...args: Parameters<ScrollView["updateLayout"]>) => {
     update.call(viewport, ...args);
-    const next = prompts[currentPrompt()]?.text ?? "";
-    const visible = prompts.length > 0;
+    const prompt = prompts[currentPrompt()];
+    const next = prompt?.text ?? "";
+    // Pin only after the prompt's first line has scrolled out of view.
+    const visible = !!prompt && prompt.row < viewport.scrollTop;
     if (next === label && visible === headerVisible) return;
     label = next;
     headerVisible = visible;

@@ -17,6 +17,7 @@ import unittest
 PI = Path.home() / ".pi/agent/bin/pi"
 EXTENSION = Path(__file__).resolve().parents[1] / "pi/transcript-view.ts"
 PINNED = re.compile("│ You: Test prompt (\\d+)\\b".encode())
+PROMPT = re.compile(rb"Test prompt (\d+)\b")
 SGR = re.compile(rb"\x1b\[[0-9;:]*m")
 
 
@@ -39,10 +40,10 @@ class TranscriptNavigationTests(unittest.TestCase):
                                 message=dict(timestamp=1772323200000, **message)))
 
         # Several prompts share the end of the viewport; the early ones have tall responses.
-        for number, size in enumerate((32, 35, 1, 1, 1), start=1):
+        for number, size in enumerate((32, 35, 32, 35, 32), start=1):
             append(role="user", content=f"Test prompt {number}")
             append(role="assistant", provider="openai", api="openai-responses", model="fixture", stopReason="stop",
-                   content=[dict(type="text", text="\n".join(f"Paragraph {i}" for i in range(size)))],
+                   content=[dict(type="text", text="\n".join(f"Paragraph {number}.{i}" for i in range(size)))],
                    usage=dict(input=1, output=1, cacheRead=0, cacheWrite=0, totalTokens=2, cost=dict(total=0)))
         session = root / "fixture.jsonl"
         session.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
@@ -55,7 +56,7 @@ class TranscriptNavigationTests(unittest.TestCase):
             os.execve(PI, [str(PI), "--offline", "--no-approve", "--tui-mode", "fullscreen", "--use-theme", "dark",
                            "-e", str(EXTENSION), "--session", str(session)], env)
 
-        def wait_for_prompt(expected):
+        def wait_for(pattern, expected, *, no_pin=False):
             output = bytearray()
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
@@ -66,23 +67,29 @@ class TranscriptNavigationTests(unittest.TestCase):
                         if exc.errno != errno.EIO:
                             raise
                         break
-                    if str(expected).encode() in PINNED.findall(SGR.sub(b"", output)):
+                    plain = SGR.sub(b"", output)
+                    if expected in pattern.findall(plain):
+                        if no_pin:
+                            self.assertNotIn(expected, PINNED.findall(plain))
                         return
-            self.fail(f"Expected pinned prompt {expected}; received {PINNED.findall(SGR.sub(b'', output))}")
+            self.fail(f"Expected {expected!r}; saw {pattern.findall(SGR.sub(b'', output))}")
 
         def press(key, expected):
             os.write(fd, key)
-            wait_for_prompt(expected)
+            wait_for(PROMPT, str(expected).encode(), no_pin=True)
 
         try:
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 75, 0, 0))
-            wait_for_prompt(5)
+            wait_for(PINNED, b"5")
             for key, order in ((b"\x1b[5~", (4, 3, 2, 1)), (b"\x1b[6~", (2, 3, 4, 5))):
                 for expected in order:
                     press(key, expected)
+            os.write(fd, b"\x1b[6~")  # Page Down again jumps to the live end.
+            wait_for(re.compile(rb"(Paragraph 5\.31)"), b"Paragraph 5.31")
             press(b"\x1b[5~", 4)
-            press(b"\x1b[5;3~", 2)  # Alt+Page Up moves the viewport normally.
-            press(b"\x1b[6~", 3)    # The jump now starts from the new viewport position.
+            os.write(fd, b"\x1b[6;3~")  # Scroll into prompt 4's reply, where the header is useful.
+            wait_for(PINNED, b"4")
+            press(b"\x1b[6~", 5)
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
