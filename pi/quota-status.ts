@@ -203,26 +203,23 @@ type Entry = ReturnType<ExtensionContext["sessionManager"]["getEntries"]>[number
 const entryUsage = (entry: Entry) => entry.type === "message"
   ? (entry.message.role === "assistant" || entry.message.role === "toolResult" ? entry.message.usage : undefined)
   : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary" ? entry.usage : undefined);
-const usageEntry = "workstation-prompt-usage";
-type PromptUsage = { input: number; output: number; usd: number; estimated: boolean; accountUsed?: number; accountDelta?: number };
+const usageEntry = "workstation-prompt-usage-uncached";
+type PromptUsage = { input: number; output: number; usd: number; estimated: boolean; accountDelta?: number };
 
 export function promptUsage(entries: readonly Entry[], before?: Quota, after?: Quota): PromptUsage | undefined {
   const result: PromptUsage = { input: 0, output: 0, usd: 0, estimated: false };
   for (const entry of entries) {
     const usage = entryUsage(entry);
     if (!usage) continue;
-    result.input += usage.input + usage.cacheRead + usage.cacheWrite;
+    result.input += usage.input;
     result.output += usage.output;
     result.usd += usage.cost.total;
     result.estimated ||= !usage.cost.totalFromProvider;
   }
   if (!result.input && !result.output && !result.usd) return;
-  if (after) {
-    result.accountUsed = 100 - after.remaining;
-    if (before?.resetAt !== undefined && before.resetAt === after.resetAt &&
-        after.observedAt >= before.observedAt && after.remaining <= before.remaining) {
-      result.accountDelta = before.remaining - after.remaining;
-    }
+  if (after && before?.resetAt !== undefined && before.resetAt === after.resetAt &&
+      after.observedAt >= before.observedAt && after.remaining <= before.remaining) {
+    result.accountDelta = before.remaining - after.remaining;
   }
   return result;
 }
@@ -230,8 +227,8 @@ export function promptUsage(entries: readonly Entry[], before?: Quota, after?: Q
 export function promptUsageLine(data: PromptUsage): string {
   const percent = (value: number) => String(Number(value.toFixed(2)));
   const usd = data.usd > 0 && data.usd < 0.0001 ? "<$0.0001" : `$${data.usd.toFixed(4)}`;
-  const window = typeof data.accountUsed !== "number" || !Number.isFinite(data.accountUsed) ? "5h acct —" :
-    `5h acct ${percent(data.accountUsed)}% used${typeof data.accountDelta === "number" && Number.isFinite(data.accountDelta) ? ` (+${percent(data.accountDelta)} pp)` : ""}`;
+  const window = typeof data.accountDelta === "number" && Number.isFinite(data.accountDelta)
+    ? `5h ${percent(data.accountDelta)}%` : "5h —";
   return `In ${shortenNumber(data.input)} · Out ${shortenNumber(data.output)} · ${data.estimated ? "~" : ""}${usd} · ${window}`;
 }
 

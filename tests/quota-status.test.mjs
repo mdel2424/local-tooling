@@ -55,19 +55,20 @@ test("Codex warns below 25% in either window and ignores stale readings", () => 
   assert.deepEqual(lowCodexWindows({ "5h": { remaining: 3, observedAt: now - 10 * 60_000 } }, now), []);
 });
 
-test("prompt usage totals multiple calls including cache and labels account-only quota deltas", () => {
+test("prompt usage excludes cached input while preserving recorded cost and account quota", () => {
   const first = { input: 200, cacheRead: 1000, cacheWrite: 0, output: 81, cost: { total: 0.003, totalFromProvider: true } };
   const other = { input: 31, cacheRead: 0, cacheWrite: 9, output: 11, cost: { total: 0.002 } };
   const entries = [{ type: "message", message: { role: "assistant", usage: first } }, { type: "usage", usage: other }];
   const before = { remaining: 74.2, resetAt: now + hour, observedAt: now };
   const after = { remaining: 73.8, resetAt: now + hour, observedAt: now + 1000 };
   const usage = promptUsage(entries, before, after);
-  assert.equal(usage.input, 1240);
+  assert.equal(usage.input, 231);
   assert.equal(usage.output, 92);
-  assert.equal(promptUsageLine(usage), "In 1.2k · Out 92 · ~$0.0050 · 5h acct 26.2% used (+0.4 pp)");
-  assert.doesNotMatch(promptUsageLine(promptUsage(entries, before, { ...after, resetAt: now + 2 * hour })), /pp/);
-  assert.doesNotMatch(promptUsageLine(promptUsage(entries, before, { ...after, remaining: 75 })), /pp/);
-  assert.match(promptUsageLine(promptUsage(entries, before)), /5h acct —/);
+  assert.equal(promptUsageLine(usage), "In 231 · Out 92 · ~$0.0050 · 5h 0.4%");
+  assert.match(promptUsageLine(promptUsage(entries, before, { ...after, resetAt: now + 2 * hour })), /5h —$/);
+  assert.match(promptUsageLine(promptUsage(entries, before, { ...after, remaining: 75 })), /5h —$/);
+  assert.match(promptUsageLine(promptUsage(entries, before, { ...after, remaining: before.remaining })), /5h 0%$/);
+  assert.match(promptUsageLine(promptUsage(entries, before)), /5h —$/);
   assert.equal(promptUsage([]), undefined);
 });
 
