@@ -50,6 +50,7 @@ class PiInstallTests(unittest.TestCase):
         for name in (".bashrc", ".zshrc"):
             (self.home / name).write_text("# existing shell config")
 
+        (self.agent / "keybindings.json").write_text('{"app.tools.expand":["ctrl+o"],"app.exit":[]}')
         (self.bin / "presume").symlink_to(ROOT / "tools/psync")
         (self.bin / "aresume").symlink_to(ROOT / "tools/aresume")
         with (self.home / ".bashrc").open("a") as rc:
@@ -88,7 +89,9 @@ class PiInstallTests(unittest.TestCase):
         })
         keys = json.loads((self.agent / "keybindings.json").read_text())
         self.assertEqual(keys["app.thinking.toggle"], [])
-        self.assertEqual(keys["app.tools.expand"], ["ctrl+o"])
+        self.assertEqual(keys["app.tools.expand"], ["ctrl+alt+o"])
+        self.assertEqual(keys["app.message.copy"], ["ctrl+o", "ctrl+x"])
+        self.assertEqual(keys["app.exit"], [])
         self.assertIn("pageUp", keys["tui.altScreen.previousPrompt"])
         self.assertIn("pageDown", keys["tui.altScreen.nextPrompt"])
         self.assertEqual((self.home / ".config/kitty/agent-palette.conf").resolve(), ROOT / "configs/kitty-agent.conf")

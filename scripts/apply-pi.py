@@ -80,7 +80,7 @@ class Installer:
 
         migrated = False
         for key, previous in (replace_defaults or {}).items():
-            if existing.get(key) == previous:
+            if existing.get(key) in previous:
                 existing[key] = defaults[key]
                 migrated = True
         if not (merge(existing, defaults) or migrated):
@@ -138,12 +138,13 @@ class Installer:
             "defaultThinkingLevel": "high", "showHardwareCursor": True,
         })
         self.json_defaults(agent / "keybindings.json", {
-            "app.thinking.toggle": [], "app.tools.expand": ["ctrl+o"],
+            "app.thinking.toggle": [], "app.tools.expand": ["ctrl+alt+o"],
+            "app.message.copy": ["ctrl+o", "ctrl+x"],
             "tui.altScreen.search": ["ctrl+shift+f", "ctrl+alt+f"],
             "tui.altScreen.pageUp": ["alt+pageUp"], "tui.altScreen.pageDown": ["alt+pageDown"],
             "tui.altScreen.previousPrompt": ["pageUp", "ctrl+shift+up"],
             "tui.altScreen.nextPrompt": ["pageDown", "ctrl+shift+down"],
-        }, replace_defaults={"app.tools.expand": ["ctrl+t", "ctrl+o"]})
+        }, replace_defaults={"app.tools.expand": (["ctrl+t", "ctrl+o"], ["ctrl+o"], "ctrl+o")})
         self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")
         self.link(ROOT / "skills/pi-context-bridge", home / ".agents/skills/pi-context-bridge")
         self.link(ROOT / "skills/pi-context-bridge", home / ".gemini/config/skills/pi-context-bridge")
