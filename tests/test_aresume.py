@@ -374,6 +374,116 @@ sys.exit(42 if sys.argv[1] == 'fail' else 0)
             "agy(trip-2026)",
         )
 
+    def test_launch_with_worker_pushes_after_kitty_tab_close_sighup(self):
+        import signal
+        import sqlite3
+        import time
+
+        remote = self.tmp / "remote-hup.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
+
+        base = self.tmp / "hup-machine"
+        data = base / "antigravity-cli"
+        (data / "cache").mkdir(parents=True)
+        (data / "conversations").mkdir(parents=True)
+        (data / "brain").mkdir(parents=True)
+        repo = base / "repo"
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(remote)], check=True, capture_output=True)
+        state = base / "state"
+        archive_db = base / "aresume-archive.sqlite3"
+
+        bin_dir = self.tmp / "hup-bin"
+        bin_dir.mkdir()
+        ready_file = self.tmp / "fake-agy-ready"
+        cid = "cccccccc-3333-3333-3333-333333333333"
+        fake_agy = bin_dir / "agy"
+        fake_agy.write_text(f"""#!{sys.executable}
+import json, os, signal, sqlite3, sys, time
+from pathlib import Path
+
+data = Path(os.environ["ANTIGRAVITY_CLI_DIR"])
+cid = {cid!r}
+ready = Path({str(ready_file)!r})
+
+def on_hup(_sig, _frame):
+    db_file = data / "conversations" / f"{{cid}}.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE turns (msg TEXT)")
+    conn.execute("INSERT INTO turns VALUES ('saved-on-tab-close')")
+    conn.commit()
+    conn.close()
+    meta = {{
+        "conversations": {{
+            cid: {{
+                "summary": {{
+                    "ID": cid,
+                    "Title": "Saved On Close",
+                    "Preview": "hello",
+                    "UpdatedAt": "2026-12-13T21:18:00Z",
+                    "WorkspaceURIs": ["file:///home/example/proj"],
+                }},
+                "is_internal": False,
+            }}
+        }}
+    }}
+    (data / "cache" / "conversation_metadata.json").write_text(json.dumps(meta))
+    sys.exit(0)
+
+signal.signal(signal.SIGHUP, on_hup)
+ready.write_text("ready")
+while True:
+    time.sleep(0.1)
+""")
+        fake_agy.chmod(0o700)
+
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "ANTIGRAVITY_CLI_DIR": str(data),
+            "AGYSYNC_REPO_DIR": str(repo),
+            "AGYSYNC_STATE_DIR": str(state),
+            "ARESUME_ARCHIVE_DB": str(archive_db),
+        }
+        # Run launch_with_worker directly (simulates interactive agy wrapper without needing a PTY).
+        runner = (
+            "import importlib.machinery, importlib.util, os, sys\n"
+            f"p = {str(ASYNC_SCRIPT)!r}\n"
+            "loader = importlib.machinery.SourceFileLoader('async_run', p)\n"
+            "spec = importlib.util.spec_from_loader('async_run', loader)\n"
+            "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
+            "am = mod.load_aresume_module()\n"
+            "s = mod.AgySync(am.default_data_dir(), mod.default_repo_dir(), mod.default_state_dir(), am.default_archive_db(), am)\n"
+            f"sys.exit(s.launch_with_worker([{str(fake_agy)!r}], already_pulled=True))\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", runner], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 5.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_file.exists(), "fake agy never became ready")
+
+        # Simulate closing the Kitty tab (SIGHUP to wrapper).
+        proc.send_signal(signal.SIGHUP)
+        proc.wait(timeout=5)
+
+        # Wait for the detached _sync-on-exit worker to push to the bare remote.
+        pushed_db = False
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            ls = subprocess.run(
+                ["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main"],
+                capture_output=True, text=True,
+            )
+            if ls.returncode == 0 and f"conversations/{cid}.db" in ls.stdout:
+                pushed_db = True
+                break
+            time.sleep(0.1)
+        self.assertTrue(pushed_db, f"detached worker did not push after SIGHUP; log={(state / 'terminal-close.log').read_text() if (state / 'terminal-close.log').exists() else 'missing'}")
+
     @unittest.skipUnless(shutil.which("kitty"), "needs kitty installed")
     def test_kitty_agent_conf_when_focus_on_expression_parses_cleanly(self):
         conf = ROOT / "configs" / "kitty-agent.conf"

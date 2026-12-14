@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from contextlib import closing, contextmanager
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -70,29 +72,13 @@ def session_key(conv_id: str) -> str:
     return hashlib.sha256(conv_id.encode("utf-8")).hexdigest()
 
 
-def is_db_active(conv_db: Path) -> bool:
-    """Return True if a conversation SQLite DB looks actively open/written right now."""
-    wal = conv_db.with_name(conv_db.name + "-wal")
-    shm = conv_db.with_name(conv_db.name + "-shm")
-    now = time.time()
-    for aux in (wal, shm):
-        try:
-            st = aux.stat()
-            if st.st_size > 0 and (now - st.st_mtime) < 15:
-                return True
-        except OSError:
-            pass
-    return False
-
-
 def sqlite_snapshot(src: Path, dst: Path) -> None:
-    """Copy a SQLite database safely using SQLite's online backup API."""
+    """Copy a SQLite database safely using SQLite's online backup API (WAL-safe)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix=".agysync-", suffix=".db", dir=dst.parent, delete=False) as tmp:
         tmp_path = Path(tmp.name)
     try:
-        src_uri = f"file:{src}?mode=ro"
-        with closing(sqlite3.connect(src_uri, uri=True, timeout=2.0)) as sconn:
+        with closing(sqlite3.connect(src, timeout=2.0)) as sconn:
             with closing(sqlite3.connect(tmp_path, timeout=2.0)) as dconn:
                 sconn.backup(dconn)
         os.chmod(tmp_path, 0o600)
@@ -187,13 +173,18 @@ class AgySync:
     def gitdir(self) -> Path:
         return self.repo_dir / ".git"
 
+    @property
+    def exit_log(self) -> Path:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        return self.state_dir / "terminal-close.log"
+
     @contextmanager
-    def lock(self, name: str, *, nonblocking: bool = False):
+    def lock(self, name: str, *, nonblocking: bool = False, shared: bool = False):
         self.state_dir.mkdir(parents=True, exist_ok=True)
         path = self.state_dir / f"{name}.lock"
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+            mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (fcntl.LOCK_NB if nonblocking else 0)
             fcntl.flock(fd, mode)
             yield fd
         finally:
@@ -321,12 +312,13 @@ class AgySync:
         for src_db in conv_src_dir.glob("*.db"):
             cid = src_db.stem
             dst_db = conv_dst_dir / src_db.name
-            if dst_db.exists() and is_db_active(dst_db):
-                continue
             remote_ts = float((index_entries.get(cid) or {}).get("worked_at") or src_db.stat().st_mtime)
             local_ts = dst_db.stat().st_mtime if dst_db.exists() else 0.0
             if not dst_db.exists() or remote_ts > local_ts + 2.0:
-                sqlite_snapshot(src_db, dst_db)
+                try:
+                    sqlite_snapshot(src_db, dst_db)
+                except sqlite3.OperationalError:
+                    continue
                 try:
                     os.utime(dst_db, (remote_ts, remote_ts))
                 except OSError:
@@ -420,14 +412,15 @@ class AgySync:
                 if src_db.stat().st_size > MAX_DB_SIZE:
                     skipped_large += 1
                     continue
-                if is_db_active(src_db):
-                    skipped_active += 1
-                    continue
                 dst_db = conv_dst_dir / src_db.name
                 prev_ts = float((index_sessions.get(s.session_id) or {}).get("worked_at") or 0.0)
                 if not dst_db.exists() or s.worked_at > prev_ts + 1.0 or src_db.stat().st_mtime > dst_db.stat().st_mtime + 1.0:
-                    sqlite_snapshot(src_db, dst_db)
-                    snapshotted += 1
+                    try:
+                        sqlite_snapshot(src_db, dst_db)
+                        snapshotted += 1
+                    except sqlite3.OperationalError:
+                        skipped_active += 1
+                        continue
                 iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(s.worked_at)) if s.worked_at else ""
                 index_sessions[s.session_id] = {
                     "id": s.session_id,
@@ -464,6 +457,98 @@ class AgySync:
             if skipped_large:
                 notes.append(f"skipped {skipped_large} >95 MiB")
             return pushed_msg + (f" ({', '.join(notes)})" if notes else "")
+
+    def sync_on_exit(self) -> int:
+        # Both the wrapper and agy inherit the pipe write end; EOF means both have exited.
+        sys.stdin.buffer.read()
+        try:
+            with self.lock("active", nonblocking=True):
+                msg = self.push()
+                report(msg)
+                return 0
+        except BlockingIOError:
+            report("another wrapped agy session is open; deferring push.")
+            return 0
+        except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            report(f"exit push failed ({exc}); retry `async push` later.")
+            return 1
+
+    def launch_with_worker(self, cmd: list[str], *, already_pulled: bool = False) -> int:
+        """Run agy with a detached SIGHUP-safe exit watcher so closing a Kitty tab still pushes."""
+        if not self.gitdir.exists() or os.environ.get("AGYSYNC_DISABLE"):
+            os.execv(cmd[0], cmd)
+
+        with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as live:
+            with self.lock("git"):
+                try:
+                    fd = live.enter_context(self.lock("active", nonblocking=True))
+                    if not already_pulled:
+                        try:
+                            report(self.pull())
+                        except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                            report(f"using local sessions ({exc})")
+                    fcntl.flock(fd, fcntl.LOCK_SH)
+                except BlockingIOError:
+                    if not already_pulled:
+                        report("another wrapped agy session is open; skipping pull.")
+                    fd = live.enter_context(self.lock("active", shared=True))
+
+            # Start detached watcher before agy. It survives Kitty tab close (SIGHUP).
+            reader, writer = os.pipe()
+            cleanup.callback(os.close, writer)
+            env = {
+                **os.environ,
+                "ANTIGRAVITY_CLI_DIR": str(self.data_dir),
+                "AGYSYNC_REPO_DIR": str(self.repo_dir),
+                "AGYSYNC_STATE_DIR": str(self.state_dir),
+                "ARESUME_ARCHIVE_DB": str(self.archive_db),
+            }
+            try:
+                log_fd = os.open(self.exit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    watcher = subprocess.Popen(
+                        [sys.executable, str(Path(__file__).resolve()), "_sync-on-exit"],
+                        stdin=reader,
+                        stdout=log_fd,
+                        stderr=log_fd,
+                        start_new_session=True,
+                        env=env,
+                    )
+                finally:
+                    os.close(log_fd)
+            finally:
+                os.close(reader)
+
+            child = None
+            closing = None
+
+            def forward_signal(signum, _frame):
+                nonlocal closing
+                if closing is None:
+                    closing = signum
+                    if child is not None:
+                        with contextlib.suppress(ProcessLookupError):
+                            child.send_signal(signum)
+
+            for sig, handler in ((signal.SIGHUP, forward_signal), (signal.SIGTERM, forward_signal), (signal.SIGINT, lambda *_: None)):
+                live.callback(signal.signal, sig, signal.signal(sig, handler))
+            if closing is not None:
+                return 128 + closing
+
+            # agy inherits both the shared active lock FD and pipe writer FD.
+            with subprocess.Popen(cmd, pass_fds=(fd, writer)) as child:
+                if closing is not None:
+                    sig_to_send, closing = closing, None
+                    forward_signal(sig_to_send, None)
+                status = child.wait()
+            child = None
+
+        if closing is None:
+            report("Syncing Antigravity sessions on exit...")
+            rc = watcher.wait()
+            if rc != 0:
+                report(f"automatic sync failed; see {self.exit_log} or retry `async push`.")
+        return status if status >= 0 else 128 - status
 
     def pull_best_effort(self) -> None:
         if not self.gitdir.exists() or os.environ.get("AGYSYNC_DISABLE"):
@@ -545,7 +630,10 @@ def launch_agy(sync: AgySync, agy_args: list[str]) -> int:
         os.execv(agy_bin, [agy_bin, *agy_args])
 
     want_continue, cleaned_args = strip_continue_flags(agy_args)
-    sync.pull_best_effort()
+    already_pulled = False
+    if want_continue:
+        sync.pull_best_effort()
+        already_pulled = True
 
     final_args = list(cleaned_args)
     if want_continue:
@@ -555,14 +643,7 @@ def launch_agy(sync: AgySync, agy_args: list[str]) -> int:
         else:
             report("no prior human Antigravity session in this directory; starting a fresh session.")
 
-    if not sync.gitdir.exists():
-        os.execv(agy_bin, [agy_bin, *final_args])
-
-    with sync.lock("active"):
-        proc = subprocess.run([agy_bin, *final_args])
-        rc = proc.returncode
-    sync.push_best_effort()
-    return rc
+    return sync.launch_with_worker([agy_bin, *final_args], already_pulled=already_pulled)
 
 
 def launch_aresume(sync: AgySync, aresume_args: list[str]) -> int:
@@ -608,15 +689,7 @@ def launch_aresume(sync: AgySync, aresume_args: list[str]) -> int:
     elif target_cwd:
         report(f"workspace no longer exists ({target_cwd}); launching in current directory.")
 
-    cmd = [agy_bin, "--resume", selected.session_id, *extra_args]
-    if not sync.gitdir.exists():
-        os.execv(agy_bin, cmd)
-
-    with sync.lock("active"):
-        proc = subprocess.run(cmd)
-        rc = proc.returncode
-    sync.push_best_effort()
-    return rc
+    return sync.launch_with_worker([agy_bin, "--resume", selected.session_id, *extra_args], already_pulled=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -630,6 +703,8 @@ def main(argv: list[str] | None = None) -> int:
         aresume_mod=aresume_mod,
     )
 
+    if raw and raw[0] == "_sync-on-exit":
+        return sync.sync_on_exit()
     if raw and raw[0] == "_launch-agy":
         return launch_agy(sync, raw[1:])
     if raw and raw[0] == "_launch-aresume":

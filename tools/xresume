@@ -369,11 +369,7 @@ def launch_agy_selection(selected, aresume_mod, async_sync, extra_args: list[str
     if async_sync is None or not async_sync.gitdir.exists() or os.environ.get("AGYSYNC_DISABLE"):
         os.execv(agy_bin, cmd)
 
-    with async_sync.lock("active"):
-        proc = subprocess.run(cmd)
-        rc = proc.returncode
-    async_sync.push_best_effort()
-    return rc
+    return async_sync.launch_with_worker(cmd, already_pulled=True)
 
 
 def split_args(argv: list[str]) -> tuple[dict, list[str]]:
