@@ -367,11 +367,11 @@ sys.exit(42 if sys.argv[1] == 'fail' else 0)
         )
         self.assertEqual(
             run_title({"agent_state": "tool_use", "cwd": "/home/example/dev/local-tooling", "conversation_title": "Fix Layout"}),
-            "AGY(Fix Layout)",
+            "AGY(local-tooling)",
         )
         self.assertEqual(
-            run_title({"agent_state": "idle", "cwd": "/home/example/dev/local-tooling", "conversation_title": "A Very Long Antigravity Session Name That Needs Trimming"}),
-            "agy(A Very Long Antigravity Ses…)",
+            run_title({"agent_state": "idle", "workspace": {"current_dir": "/home/example/dev/trip-2026"}, "conversation_title": "Ignored Title"}),
+            "agy(trip-2026)",
         )
 
     @unittest.skipUnless(shutil.which("kitty"), "needs kitty installed")

@@ -2,8 +2,8 @@
 """Antigravity CLI terminal title script matching Pi's idle/working tab style.
 
 Outputs plain text (no ANSI):
-  - Working (`working`, `tool_use`, `thinking`, `reviewing`): AGY(<session or folder>)
-  - Idle / other:                                             agy(<session or folder>)
+  - Working (`working`, `tool_use`, `thinking`, `reviewing`): AGY(<working-folder>)
+  - Idle / other:                                             agy(<working-folder>)
 """
 
 from __future__ import annotations
@@ -55,12 +55,7 @@ def workspace_folder(data: dict[str, Any]) -> str:
 def format_title(data: dict[str, Any]) -> str:
     state = str(data.get("agent_state") or "idle").strip().lower()
     prefix = "AGY" if state in WORKING_STATES else "agy"
-
-    title = data.get("conversation_title")
-    if isinstance(title, str) and title.strip():
-        label = clean_label(title.strip())
-    else:
-        label = clean_label(workspace_folder(data))
+    label = clean_label(workspace_folder(data))
     return f"{prefix}({label})"
 
 

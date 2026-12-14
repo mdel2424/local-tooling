@@ -10,7 +10,7 @@ This guide covers the Antigravity CLI (`agy`) workflows bridged from the Pi setu
 | `pi -c` (pull + continue latest CWD session) | `agy -c` shell hook in `configs/aresume.sh` (pulls via `async` and skips Pi-delegated/worker sessions) |
 | `psync` (private Git session sync + archive branch) | `async` (`tools/async`, separate private repo at `~/.local/share/agysync/repo`) |
 | `Ctrl+D` Deepgram dictation (`better-pi-voice`) | Kitty conditional keymap `Ctrl+D → F5` (`configs/kitty-agent.conf`) + `/settings` → **Voice Mode** → **Dictate** |
-| `pi/quota-status.ts` footer & `π`/`Π` tab title | `bin/agy-statusline.py` + `bin/agy-title.py` (`agy(<session or cwd>)` idle, `AGY(<session or cwd>)` working) |
+| `pi/quota-status.ts` footer & `π`/`Π` tab title | `bin/agy-statusline.py` + `bin/agy-title.py` (`agy(<working-folder>)` idle, `AGY(<working-folder>)` working) |
 | `pi/turn-finished-ping.ts`, fullscreen layout & hardware cursor | `altScreenMode: "always"`, `notifications: true`, `pickerGrouping: "grouped"`, `useTerminalCursor: true` in `configs/agy-settings.snippet.json` + Kitty `bell_on_tab no` and padding in `configs/kitty-agent.conf` |
 | Shared Pi skills & context continuity | `skills/pi-context-bridge`, `skills/document-workflows`, `skills/deep-research`, `skills/pi-partner` |
 
@@ -44,7 +44,7 @@ If no human interactive session exists in a directory where only Pi workers ran,
 ## Terminal layout and dynamic tabs
 
 - **Preventing bottom-line creep:** `configs/agy-settings.snippet.json` sets `"altScreenMode": "always"` so Antigravity renders in the full alternate-screen viewport (anchoring the prompt and status line to the bottom edge instead of inline scrollback), while `configs/kitty-agent.conf` keeps padding (`window_padding_width 4 8`) and disables Kitty's tab bell icon (`bell_on_tab no`). Reload Kitty live with `Ctrl+Shift+F5`.
-- **Dynamic tab titles (`bin/agy-title.py`):** Matches Pi's `π`/`Π` convention — displays `agy(<session title or cwd>)` when idle and `AGY(<session title or cwd>)` while `working`, `tool_use`, `thinking`, or `reviewing`.
+- **Dynamic tab & window titles (`bin/agy-title.py`):** Matches Pi's `π`/`Π` convention — displays `agy(<working-folder>)` when idle and `AGY(<working-folder>)` while `working`, `tool_use`, `thinking`, or `reviewing` in both the Kitty tab and top OS window titlebar.
 
 ## Voice dictation (`Ctrl+D`) in Kitty
 
