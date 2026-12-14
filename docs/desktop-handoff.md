@@ -15,7 +15,7 @@ python3 scripts/apply-pi.py --apply
 python3 scripts/apply-pi.py --check
 ```
 
-If either checkout is missing, use the [Pi workstation setup guide](pi-workstation.md) and [Antigravity workstation & bridge guide](agy-workstation.md). The installer repoints known old links but leaves unrelated files alone; resolve any reported conflicts before retiring the old checkout. In a new terminal, `command -v pi`, `command -v presume`, `command -v aresume`, and `command -v async` should resolve to `~/.local/bin`. `pi --version` should still report the installed Pi release, and `pi mcp list` should show `agy-partner` connected. Use `/reload` in Pi sessions already open on the desktop. In an existing Bash/Zsh shell, run `source ~/.config/agent-sync/presume.sh` and `source ~/.config/agent-sync/aresume.sh` to load both shell hooks.
+If either checkout is missing, use the [Pi workstation setup guide](pi-workstation.md) and [Antigravity workstation & bridge guide](agy-workstation.md). The installer repoints known old links but leaves unrelated files alone; resolve any reported conflicts before retiring the old checkout. In a new terminal, `command -v pi`, `command -v presume`, `command -v aresume`, `command -v xresume`, and `command -v async` should resolve to `~/.local/bin`. `pi --version` should still report the installed Pi release, and `pi mcp list` should show `agy-partner` connected. Use `/reload` in Pi sessions already open on the desktop. In an existing Bash/Zsh shell, run `source ~/.config/agent-sync/presume.sh`, `source ~/.config/agent-sync/aresume.sh`, and `source ~/.config/agent-sync/xresume.sh` to load all shell hooks.
 
 Install the [pinned `/btw` package](pi-workstation.md#btw-side-conversations) separately if `pi list` doesn't show it. If the `π(working-folder)` tab title still has a busy glyph in front, open Pi's `/settings` and set **Terminal progress** to `false`.
 
@@ -51,7 +51,7 @@ In Hex, open **Vocabulary → Import** and select `vocabulary.csv` from that fol
 
 For the same blinking caret, set `cursor_shape beam`, `cursor_blink_interval 0.5`, and `cursor_stop_blinking_after 0` in Kitty's `~/.config/kitty/kitty.conf`, then reload Kitty's config. Restart Pi after applying the installer settings.
 
-## Antigravity bridge (`aresume`, `async`, `agy -c`, dictation, and `pi-context-bridge`)
+## Antigravity bridge (`xresume`, `aresume`, `async`, `agy -c`, dictation, and `pi-context-bridge`)
 
 See [Antigravity workstation & bridge](agy-workstation.md) for the full feature table and setup details. After running `python3 scripts/apply-pi.py --apply`:
 

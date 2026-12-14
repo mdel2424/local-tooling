@@ -96,8 +96,9 @@ python3 scripts/apply-pi.py --check
 Then in any open terminal:
 ```sh
 source ~/.config/agent-sync/aresume.sh
+source ~/.config/agent-sync/xresume.sh
 ```
-1. Reload Kitty (`Ctrl+Shift+F5`) so `include agent-palette.conf` picks up the `agy` `Ctrl+D → F5` mapping.
+1. Reload Kitty (`Ctrl+Shift+F5`) so `include agent-palette.conf` picks up the `agy` `Ctrl+D → F5` mapping and `bell_on_tab no`.
 2. In `agy`, set `/settings` → **Voice Mode** → **Dictate** (and optionally `"live.toggle": []` in `/keybindings`).
 3. If using cross-device Antigravity session sync, run `async init OWNER/agy-sessions` and `async pull` with `agy` closed.
-4. Verify: `command -v aresume`, `command -v async`, `aresume --list`, and `async status`.
+4. Verify: `command -v xresume`, `command -v aresume`, `command -v async`, `xresume --list`, and `async status`.
