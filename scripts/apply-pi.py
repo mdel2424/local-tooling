@@ -131,8 +131,9 @@ class Installer:
         self.link(ROOT / "skills/deep-research", home / ".agents/skills/deep-research")
         self.link(ROOT / "skills/agy-partner", agent / "skills/agy-partner")
         self.link(ROOT / "skills/document-workflows", agent / "skills/document-workflows")
-        for extension in ("pi-workflow.ts", "quota-status.ts", "session-summary.ts", "transcript-view.ts", "hex-dictation-status.ts"):
+        for extension in ("pi-workflow.ts", "quota-status.ts", "session-summary.ts", "transcript-view.ts", "hex-dictation-status.ts", "work-plan.ts"):
             self.link(ROOT / "pi" / extension, agent / "extensions" / extension)
+        self.link(ROOT / "pi/graphite.json", agent / "themes/graphite.json")
         self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
         self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")
         self.link(ROOT / "tools/psync", local_bin / "presume")
