@@ -99,19 +99,26 @@ class Installer:
 
         self.add(path, write)
 
-    def append_lines(self, path, wanted, *, symlink_reason):
+    def retire_link(self, path, source):
+        if path.is_symlink() and path.resolve() == source.resolve():
+            self.add(path, path.unlink)
+        elif path.exists() or path.is_symlink():
+            self.report("kept", path, "unmanaged command or hook")
+
+    def append_lines(self, path, wanted, *, symlink_reason, remove=()):
         if path.is_symlink():
             self.report("kept", path, symlink_reason)
             return
         text = path.read_text() if path.exists() else ""
-        missing = [line for line in wanted if line and line not in text.splitlines()]
-        if not missing:
+        filtered = "".join(line for line in text.splitlines(keepends=True) if line.rstrip("\r\n") not in remove)
+        missing = [line for line in wanted if line and line not in filtered.splitlines()]
+        if not missing and filtered == text:
             self.report("ok", path)
             return
 
         def append():
-            with path.open("a") as stream:
-                stream.write(("\n" if text and not text.endswith("\n") else "") + "\n".join(missing) + "\n")
+            suffix = ("\n" if filtered and not filtered.endswith("\n") else "") + "\n".join(missing) + "\n" if missing else ""
+            path.write_text(filtered + suffix)
 
         self.add(path, append)
 
@@ -148,19 +155,19 @@ class Installer:
         self.link(ROOT / "pi/graphite.json", agent / "themes/graphite.json")
         self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
         self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")
-        self.link(ROOT / "tools/psync", local_bin / "presume")
-        self.link(ROOT / "tools/aresume", local_bin / "aresume")
+        self.retire_link(local_bin / "presume", ROOT / "tools/psync")
+        self.retire_link(local_bin / "aresume", ROOT / "tools/aresume")
         self.link(ROOT / "tools/xresume", local_bin / "xresume")
         self.link(ROOT / "tools/async", local_bin / "async")
-        self.link(ROOT / "configs/presume.sh", home / ".config/agent-sync/presume.sh")
+        self.retire_link(home / ".config/agent-sync/presume.sh", ROOT / "configs/presume.sh")
         self.link(ROOT / "configs/aresume.sh", home / ".config/agent-sync/aresume.sh")
         self.link(ROOT / "configs/xresume.sh", home / ".config/agent-sync/xresume.sh")
         shells = [home / ".bashrc"]
         if (home / ".zshrc").exists() or Path(os.environ.get("SHELL", "")).name == "zsh":
             shells.append(home / ".zshrc")
         for rc in shells:
-            self.append_lines(rc, [PRESUME_SOURCE, ARESUME_SOURCE, XRESUME_SOURCE],
-                              symlink_reason="source ~/.config/agent-sync/{presume,aresume,xresume}.sh manually")
+            self.append_lines(rc, [ARESUME_SOURCE, XRESUME_SOURCE], remove=(PRESUME_SOURCE,),
+                              symlink_reason="source ~/.config/agent-sync/{aresume,xresume}.sh manually")
         self.link(ROOT / "tools/psync", local_bin / "psync", replace=home / ".agent-context/tools/psync")
         self.link(ROOT / "skills/pi-sync-setup", agent / "skills/pi-sync-setup",
                   replace=home / ".agent-context/skills/pi-sync-setup")

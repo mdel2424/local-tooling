@@ -50,13 +50,20 @@ class PiInstallTests(unittest.TestCase):
         for name in (".bashrc", ".zshrc"):
             (self.home / name).write_text("# existing shell config")
 
+        (self.bin / "presume").symlink_to(ROOT / "tools/psync")
+        (self.bin / "aresume").symlink_to(ROOT / "tools/aresume")
+        with (self.home / ".bashrc").open("a") as rc:
+            rc.write('\nif [ -r "$HOME/.config/agent-sync/presume.sh" ]; then . "$HOME/.config/agent-sync/presume.sh"; fi\n')
         self.assertIn("[plan]", self.invoke("--dry-run"))
+        self.assertTrue((self.bin / "presume").is_symlink())
         self.assertEqual((self.bin / "pi").resolve(), managed)
         self.assertEqual(json.loads(cfg.read_text()), defaults)
         self.invoke("--apply")
-        for name in ("pi", "psync", "presume"):
+        for name in ("pi", "psync"):
             self.assertEqual((self.bin / name).resolve(), ROOT / "tools/psync")
-        self.assertEqual((self.bin / "aresume").resolve(), ROOT / "tools/aresume")
+        for name in ("presume", "aresume"):
+            self.assertFalse((self.bin / name).exists())
+            self.assertFalse((self.bin / name).is_symlink())
         self.assertEqual((self.bin / "xresume").resolve(), ROOT / "tools/xresume")
         self.assertEqual((self.bin / "async").resolve(), ROOT / "tools/async")
         self.assertEqual((self.bin / "agy-title.py").resolve(), ROOT / "bin/agy-title.py")
@@ -66,13 +73,13 @@ class PiInstallTests(unittest.TestCase):
         self.assertEqual(managed.read_text(), "managed launcher")
         self.assertEqual(note.read_text(), "Private local instructions")
         self.assertTrue(inputrc.read_text().startswith("set bell-style none\n"))
-        self.assertEqual((self.home / ".config/agent-sync/presume.sh").resolve(), ROOT / "configs/presume.sh")
+        self.assertFalse((self.home / ".config/agent-sync/presume.sh").exists())
         self.assertEqual((self.home / ".config/agent-sync/aresume.sh").resolve(), ROOT / "configs/aresume.sh")
         self.assertEqual((self.home / ".config/agent-sync/xresume.sh").resolve(), ROOT / "configs/xresume.sh")
         for name in (".bashrc", ".zshrc"):
             rc = (self.home / name).read_text()
             self.assertTrue(rc.startswith("# existing shell config\n"))
-            self.assertIn('. "$HOME/.config/agent-sync/presume.sh"', rc)
+            self.assertNotIn('. "$HOME/.config/agent-sync/presume.sh"', rc)
             self.assertIn('. "$HOME/.config/agent-sync/aresume.sh"', rc)
             self.assertIn('. "$HOME/.config/agent-sync/xresume.sh"', rc)
         self.assertEqual(json.loads(cfg.read_text()), {

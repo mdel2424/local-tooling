@@ -178,39 +178,10 @@ class AresumeTests(unittest.TestCase):
         ).stdout
         self.assertIn("Build picker", out_arch)
 
-    def test_aresume_shell_hook_changes_parent_cwd_only_on_success(self):
-        bin_dir = self.tmp / "bin"
-        bin_dir.mkdir()
-        start = self.tmp / "start"
-        start.mkdir()
-        target = self.tmp / "work with spaces\nand a newline"
-        target.mkdir()
-        fake = bin_dir / "aresume"
-        fake.write_text(f"""#!{sys.executable}
-import os, sys
-from pathlib import Path
-if sys.argv[1] != 'cancel':
-    Path(os.environ['ARESUME_CWD_FILE']).write_bytes(os.fsencode(os.environ['TARGET']) + b'\\0')
-print('original stdout', end='')
-sys.exit(42 if sys.argv[1] == 'fail' else 0)
-""")
-        fake.chmod(0o700)
-        env = {
-            **os.environ,
-            "PATH": f"{bin_dir}:/usr/bin:/bin",
-            "ARESUME_HOOK": str(HOOK),
-            "TARGET": str(target),
-            "TMPDIR": str(self.tmp),
-        }
+    def test_shell_hook_wraps_agy_without_installing_aresume(self):
         for shell in filter(None, (shutil.which("bash"), shutil.which("zsh"))):
-            for mode, cwd, code in [("open", target, 0), ("cancel", start, 0), ("fail", start, 42)]:
-                result = subprocess.run(
-                    [shell, "-c", '. "$ARESUME_HOOK"; aresume "$1"; rc=$?; printf "\\0%s\\0%s" "$PWD" "$rc"',
-                     "test", mode],
-                    cwd=start, env=env, capture_output=True, check=True, timeout=8,
-                )
-                self.assertEqual(result.stdout.split(b"\0"), [b"original stdout", os.fsencode(cwd), str(code).encode()])
-                self.assertFalse(list(self.tmp.glob("aresume.*")))
+            subprocess.run([shell, "-c", '. "$1"; ! typeset -f aresume >/dev/null && typeset -f agy >/dev/null',
+                            "test", str(HOOK)], check=True, timeout=8)
 
     def test_agy_continue_skips_pi_delegated_and_worker_sessions(self):
         ws = "/home/example/project"

@@ -1,12 +1,12 @@
 # Antigravity workstation setup & Pi bridge
 
-This guide covers the Antigravity CLI (`agy`) workflows bridged from the Pi setup in this repository: cross-workspace session resuming (`aresume`), private session sync (`async`), Pi-aware `agy -c`, Kitty `Ctrl+D` dictation, and Pi-to-Antigravity context bridging (`pi-context-bridge`).
+This guide covers the Antigravity CLI (`agy`) workflows bridged from the Pi setup in this repository: cross-workspace session resuming (`xresume`), private session sync (`async`), Pi-aware `agy -c`, Kitty `Ctrl+D` dictation, and Pi-to-Antigravity context bridging (`pi-context-bridge`).
 
 ## What is bridged from Pi
 
 | Pi workflow | Antigravity equivalent in `local-tooling` |
 |---|---|
-| `presume` (cross-workspace `fzf` picker + shell `cd`) | `aresume` (`tools/aresume` + `configs/aresume.sh`) |
+| `xresume` (Pi tab) | `xresume --agy` (Antigravity tab) |
 | `pi -c` (pull + continue latest CWD session) | `agy -c` shell hook in `configs/aresume.sh` (pulls via `async` and skips Pi-delegated/worker sessions) |
 | `psync` (private Git session sync + archive branch) | `async` (`tools/async`, separate private repo at `~/.local/share/agysync/repo`) |
 | `Ctrl+D` Deepgram dictation (`better-pi-voice`) | Kitty conditional keymap `Ctrl+D → F5` (`configs/kitty-agent.conf`) + `/settings` → **Voice Mode** → **Dictate** |
@@ -21,11 +21,11 @@ This guide covers the Antigravity CLI (`agy`) workflows bridged from the Pi setu
 | `xresume` | Unified cross-workspace picker: starts on **Pi**, press `→` to switch to **Antigravity** (`←` back to Pi, preserving your search query) |
 | `agy` | Start Antigravity in the current directory (pulls before opening and pushes on exit when `async` is configured) |
 | `agy -c` | Pull via `async` (if configured) and resume the latest **human interactive** Antigravity session in this directory, skipping Pi-delegated/worker/read-only/consult sessions |
-| `aresume` | Search all human interactive Antigravity sessions across workspaces (`WORKSPACE · TITLE · LAST MESSAGE · WORKED ON`), `cd` into the chosen workspace, and resume |
-| `aresume --cwd-only` | Limit `aresume` to the current working directory |
-| `aresume --archived` | Open locally archived sessions (`Alt+A` toggles active/archived; `Ctrl+X` archives/restores) |
-| `aresume --all` | Include Pi-delegated, partner-mcp, and `/tmp` automated sessions (`Alt+T` toggles inside the picker) |
-| `aresume --list` | Print matching sessions non-interactively |
+| `xresume --agy` | Start on the Antigravity tab |
+| `xresume --agy --cwd-only` | Limit the search to the current working directory |
+| `xresume --agy --archived` | Open archived sessions (`Alt+A` toggles active/archived; `Ctrl+X` archives/restores) |
+| `xresume --agy --all` | Include Pi-delegated and `/tmp` sessions (`Alt+T` toggles inside the picker) |
+| `xresume --agy --list` | Print matching sessions non-interactively |
 | `async status` | Show local session counts (human vs. filtered automated) and sync status |
 | `async pull` / `async push` | Manually pull or push human interactive sessions to your private sync repo |
 | `async archive-sync` | Sync `aresume` hide/restore flags on the `aresume-archive` branch without touching conversation DBs |
@@ -34,7 +34,7 @@ Set `AGYSYNC_DISABLE=1` to bypass the `agy` wrapper and run `~/.local/bin/agy` d
 
 ## Filtering Pi-delegated and worker sessions
 
-When Pi calls Antigravity via `partner-mcp` (`delegate_to_agy`, `ask_agy`, `critique_with_agy`, `review_diff_with_agy`, `consult_agy`), Antigravity records those runs in its local history and updates `last_conversations.json`. Both `aresume` and wrapped `agy -c` automatically filter out:
+When Pi calls Antigravity via `partner-mcp` (`delegate_to_agy`, `ask_agy`, `critique_with_agy`, `review_diff_with_agy`, `consult_agy`), Antigravity records those runs in its local history and updates `last_conversations.json`. Both `xresume` and wrapped `agy -c` automatically filter out:
 - Internal subagent sessions (`is_internal` / `summary.Internal`)
 - Ephemeral `/tmp/` and `/var/tmp/` workspaces (e.g. `consult_agy` scratch runs)
 - `partner-mcp` worker/delegation/read-only/blind-review prompts (`Delegated role: ...`, `OPERATING MODE: Strict read-only peer partner.`, `TASK: Independent Round-1 blind ...`, `You are a text-only peer consultant.`)
@@ -70,7 +70,7 @@ The [pi-context-bridge](../skills/pi-context-bridge/SKILL.md) skill lets you ask
 
 Unlike Pi's plain-text JSONL logs, Antigravity stores each conversation as a SQLite database (`~/.gemini/antigravity-cli/conversations/<id>.db`) alongside live caches and WAL files. `async` never initializes Git inside `~/.gemini/antigravity-cli/`. Instead, it maintains an isolated staging repo at `~/.local/share/agysync/repo` that:
 - Snapshots only **human interactive** conversation DBs via SQLite's online backup API (skipping files over 95 MiB, locked DBs, internal subagents, `/tmp`, and Pi-delegated sessions).
-- Pulls before opening `agy` / `agy -c` / `aresume` / `xresume`, and pushes when the last wrapped `agy` exits — whether you quit directly (`/exit`, `Ctrl+C` twice) or close a Kitty tab/window (handled by a detached SIGHUP-safe watcher logged to `~/.local/share/agysync/terminal-close.log`).
+- Pulls before opening `agy` / `agy -c` / `xresume`, and pushes when the last wrapped `agy` exits — whether you quit directly (`/exit`, `Ctrl+C` twice) or close a Kitty tab/window (handled by a detached SIGHUP-safe watcher logged to `~/.local/share/agysync/terminal-close.log`).
 - Syncs a lightweight `index.json` and merges missing/newer entries into `cache/conversation_metadata.json` on pull.
 - Syncs reversible `aresume` archive flags on a separate `aresume-archive` branch (mirroring `psync`'s `presume-archive`).
 
@@ -102,4 +102,4 @@ source ~/.config/agent-sync/xresume.sh
 1. Reload Kitty (`Ctrl+Shift+F5`) so `include agent-palette.conf` picks up the `agy` `Ctrl+D → F5` mapping and `bell_on_tab no`.
 2. In `agy`, set `/settings` → **Voice Mode** → **Dictate** (and optionally `"live.toggle": []` in `/keybindings`).
 3. If using cross-device Antigravity session sync, run `async init OWNER/agy-sessions` and `async pull` with `agy` closed.
-4. Verify: `command -v xresume`, `command -v aresume`, `command -v async`, `xresume --list`, and `async status`.
+4. Verify: `command -v xresume`, `command -v async`, `xresume --list`, and `async status`.
