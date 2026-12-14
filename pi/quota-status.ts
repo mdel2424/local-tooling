@@ -199,6 +199,42 @@ function shortenNumber(count: number): string {
   return `${(count / 1_000_000).toFixed(1)}M`;
 }
 
+type Entry = ReturnType<ExtensionContext["sessionManager"]["getEntries"]>[number];
+const entryUsage = (entry: Entry) => entry.type === "message"
+  ? (entry.message.role === "assistant" || entry.message.role === "toolResult" ? entry.message.usage : undefined)
+  : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary" ? entry.usage : undefined);
+const usageEntry = "workstation-prompt-usage";
+type PromptUsage = { input: number; output: number; usd: number; estimated: boolean; accountUsed?: number; accountDelta?: number };
+
+export function promptUsage(entries: readonly Entry[], before?: Quota, after?: Quota): PromptUsage | undefined {
+  const result: PromptUsage = { input: 0, output: 0, usd: 0, estimated: false };
+  for (const entry of entries) {
+    const usage = entryUsage(entry);
+    if (!usage) continue;
+    result.input += usage.input + usage.cacheRead + usage.cacheWrite;
+    result.output += usage.output;
+    result.usd += usage.cost.total;
+    result.estimated ||= !usage.cost.totalFromProvider;
+  }
+  if (!result.input && !result.output && !result.usd) return;
+  if (after) {
+    result.accountUsed = 100 - after.remaining;
+    if (before?.resetAt !== undefined && before.resetAt === after.resetAt &&
+        after.observedAt >= before.observedAt && after.remaining <= before.remaining) {
+      result.accountDelta = before.remaining - after.remaining;
+    }
+  }
+  return result;
+}
+
+export function promptUsageLine(data: PromptUsage): string {
+  const percent = (value: number) => String(Number(value.toFixed(2)));
+  const usd = data.usd > 0 && data.usd < 0.0001 ? "<$0.0001" : `$${data.usd.toFixed(4)}`;
+  const window = typeof data.accountUsed !== "number" || !Number.isFinite(data.accountUsed) ? "5h acct —" :
+    `5h acct ${percent(data.accountUsed)}% used${typeof data.accountDelta === "number" && Number.isFinite(data.accountDelta) ? ` (+${percent(data.accountDelta)} pp)` : ""}`;
+  return `In ${shortenNumber(data.input)} · Out ${shortenNumber(data.output)} · ${data.estimated ? "~" : ""}${usd} · ${window}`;
+}
+
 const plain = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, " ");
 
 export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTools> = () => import("@earendil-works/pi-tui"),
@@ -218,6 +254,16 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   let agyQuery: Promise<void> | undefined;
   let agyProblem = "";
   let working = false;
+  let promptStart: { offset: number; before?: Quota; after?: Quota } | undefined;
+  let widthTools: WidthTools | undefined;
+  pi.registerEntryRenderer?.<PromptUsage>(usageEntry, (entry, _options, theme) => ({
+    render(width) {
+      const data = entry.data;
+      if (!widthTools || !data || ![data.input, data.output, data.usd].every(Number.isFinite)) return [];
+      return [widthTools.truncateToWidth(theme.fg("dim", ` ${promptUsageLine(data)}`), width)];
+    },
+    invalidate() {},
+  }));
   let handedOff = false;
   let lastQuotaWarning = "";
   let localQuotaApproval: Promise<boolean> | undefined;
@@ -272,6 +318,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   const installFooter = async (ctx: ExtensionContext) => {
     const widths = await loadWidthTools();
     if (shutdown.signal.aborted) return;
+    widthTools = widths;
     ctx.ui.setFooter((tui, theme, data) => {
       // Pi also writes the title directly after binding the UI and on /name.
       const terminal = tui.terminal;
@@ -303,9 +350,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
             lastModel = model;
             let input = 0, output = 0, cost = 0;
             for (const entry of session.getEntries()) {
-              const usage = entry.type === "message"
-                ? (entry.message.role === "assistant" || entry.message.role === "toolResult" ? entry.message.usage : undefined)
-                : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary" ? entry.usage : undefined);
+              const usage = entryUsage(entry);
               if (!usage) continue;
               input += usage.input;
               output += usage.output;
@@ -344,6 +389,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
 
   const update = (provider: Provider, snapshot: Snapshot) => {
     if (!Object.keys(snapshot).length || shutdown.signal.aborted) return;
+    if (provider === "chatgpt" && snapshot["5h"] && promptStart) promptStart.after = snapshot["5h"];
     merge(snapshots[provider], snapshot);
     redrawFooter();
     save(provider, snapshot);
@@ -432,13 +478,20 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   pi.on("before_agent_start", async ({ systemPromptOptions }, ctx) => {
     handedOff = false;
     localQuotaApproval = undefined;
-    const now = usesCodexSafeguard(ctx) ? await refreshCodex() : undefined;
+    const observeCodex = ctx.mode === "tui" && ctx.model?.provider === chatgptProvider;
+    const now = observeCodex ? await refreshCodex() : undefined;
+    if (ctx.mode === "tui" && !promptStart) {
+      const entries = ctx.sessionManager?.getEntries?.();
+      const before = now !== undefined ? currentQuota(snapshots.chatgpt, "5h", now) : undefined;
+      if (entries) promptStart = { offset: entries.length,
+        before: before && now !== undefined && now - before.observedAt <= 15 * minute ? before : undefined };
+    }
     const tools = systemPromptOptions.selectedTools;
     const addRule = (rule: string) => {
       const rules = systemPromptOptions.promptGuidelines ??= [];
       if (!rules.includes(rule)) rules.push(rule);
     };
-    if (now !== undefined && weeklyHandoffDue(snapshots.chatgpt, now)) {
+    if (now !== undefined && usesCodexSafeguard(ctx) && weeklyHandoffDue(snapshots.chatgpt, now)) {
       await registerCheckpoint();
       if (!tools.includes(checkpointTool)) tools.push(checkpointTool);
       addRule(checkpointGuidance);
@@ -514,9 +567,14 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     redrawFooter();
   });
   pi.on("agent_start", () => setWorking(true));
-  pi.on("agent_settled", () => {
+  pi.on("agent_settled", (_event, ctx) => {
     resetStream();
     setWorking(false);
+    const start = promptStart;
+    promptStart = undefined;
+    if (!start || ctx.mode !== "tui") return;
+    const usage = promptUsage(ctx.sessionManager.getEntries().slice(start.offset), start.before, start.after);
+    if (usage) pi.appendEntry(usageEntry, usage);
   });
   pi.on("model_select", () => redrawFooter());
   pi.on("thinking_level_select", () => redrawFooter());
