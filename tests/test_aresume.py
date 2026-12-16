@@ -421,7 +421,7 @@ while True:
             "AGYSYNC_STATE_DIR": str(state),
             "ARESUME_ARCHIVE_DB": str(archive_db),
         }
-        # Run launch_with_worker directly (simulates interactive agy wrapper without needing a PTY).
+        # Exercise the bare agy path, including the startup pull, without needing a PTY.
         runner = (
             "import importlib.machinery, importlib.util, os, sys\n"
             f"p = {str(ASYNC_SCRIPT)!r}\n"
@@ -430,11 +430,17 @@ while True:
             "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)\n"
             "am = mod.load_aresume_module()\n"
             "s = mod.AgySync(am.default_data_dir(), mod.default_repo_dir(), mod.default_state_dir(), am.default_archive_db(), am)\n"
-            f"sys.exit(s.launch_with_worker([{str(fake_agy)!r}], already_pulled=True))\n"
+            "sys.stdin.isatty = sys.stdout.isatty = lambda: True\n"
+            "sys.exit(mod.launch_agy(s, []))\n"
         )
         proc = subprocess.Popen([sys.executable, "-c", runner], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def stop_wrapper():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.addCleanup(stop_wrapper)
         deadline = time.monotonic() + 5.0
-        while not ready_file.exists() and time.monotonic() < deadline:
+        while not ready_file.exists() and proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(ready_file.exists(), "fake agy never became ready")
 

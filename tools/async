@@ -479,19 +479,20 @@ class AgySync:
             os.execv(cmd[0], cmd)
 
         with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as live:
-            with self.lock("git"):
-                try:
-                    fd = live.enter_context(self.lock("active", nonblocking=True))
-                    if not already_pulled:
-                        try:
-                            report(self.pull())
-                        except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
-                            report(f"using local sessions ({exc})")
-                    fcntl.flock(fd, fcntl.LOCK_SH)
-                except BlockingIOError:
-                    if not already_pulled:
-                        report("another wrapped agy session is open; skipping pull.")
-                    fd = live.enter_context(self.lock("active", shared=True))
+            # Match exit sync: take active first; pull/push acquire git themselves.
+            try:
+                fd = live.enter_context(self.lock("active", nonblocking=True))
+            except BlockingIOError:
+                if not already_pulled:
+                    report("another wrapped agy session is open; skipping pull.")
+                fd = live.enter_context(self.lock("active", shared=True))
+            else:
+                if not already_pulled:
+                    try:
+                        report(self.pull())
+                    except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                        report(f"using local sessions ({exc})")
+                fcntl.flock(fd, fcntl.LOCK_SH)
 
             # Start detached watcher before agy. It survives Kitty tab close (SIGHUP).
             reader, writer = os.pipe()
