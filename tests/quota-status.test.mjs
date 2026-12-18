@@ -65,6 +65,8 @@ test("prompt usage excludes cached input while preserving recorded cost and acco
   assert.equal(usage.input, 231);
   assert.equal(usage.output, 92);
   assert.equal(promptUsageLine(usage), "In 231 · Out 92 · ~$0.0050 · 5h 0.4%");
+  assert.match(promptUsageLine({ ...usage, elapsedMs: 8700 }), / · 9s$/);
+  assert.match(promptUsageLine({ ...usage, elapsedMs: 125000 }), / · 2m 5s$/);
   assert.match(promptUsageLine(promptUsage(entries, before, { ...after, resetAt: now + 2 * hour })), /5h —$/);
   assert.match(promptUsageLine(promptUsage(entries, before, { ...after, remaining: 75 })), /5h —$/);
   assert.match(promptUsageLine(promptUsage(entries, before, { ...after, remaining: before.remaining })), /5h 0%$/);

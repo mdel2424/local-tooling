@@ -27,7 +27,7 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 
 [Set up private session sync](pi-sessions.md) once per machine. `pi --supervised` confirms model-issued tool calls other than built-in file inspection; it is not an OS sandbox. Use `/review` for independent review. The terminal title is `π(working-folder)` when idle and `Π(working-folder)` while Pi is working.
 
-After each prompt, Pi adds a dim usage line with uncached input, output, and recorded USD cost (including cache charges) (`~` means estimated). `5h` shows only the observed share of the five-hour window used during the prompt, not the running total. It can include concurrent account activity; `—` means no comparable reading.
+After each prompt, Pi adds a dim usage line with uncached input, output, and recorded USD cost (including cache charges) (`~` means estimated). `5h` shows only the observed share of the five-hour window used during the prompt, not the running total. It can include concurrent account activity; `—` means no comparable reading. The last figure is elapsed time, including tool calls and waits.
 
 The Pi footer groups current context (**Ctx**), session token totals (**In** and **Out**), and cost. **In** excludes separately reported cache tokens. **Out** counts generated tokens, including reasoning and tool calls, not just visible text. Model, effort, and speed sit opposite the workspace; account quotas sit opposite usage when there's room. **TPS avg** uses provider-reported output tokens (including reasoning) over active streaming time. It excludes the wait before the first token, tool execution, and aborted or buffered responses too short to measure. The average starts fresh when you open or reload Pi.
 

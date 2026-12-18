@@ -204,7 +204,7 @@ const entryUsage = (entry: Entry) => entry.type === "message"
   ? (entry.message.role === "assistant" || entry.message.role === "toolResult" ? entry.message.usage : undefined)
   : (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary" ? entry.usage : undefined);
 const usageEntry = "workstation-prompt-usage-uncached";
-type PromptUsage = { input: number; output: number; usd: number; estimated: boolean; accountDelta?: number };
+type PromptUsage = { input: number; output: number; usd: number; estimated: boolean; accountDelta?: number; elapsedMs?: number };
 
 export function promptUsage(entries: readonly Entry[], before?: Quota, after?: Quota): PromptUsage | undefined {
   const result: PromptUsage = { input: 0, output: 0, usd: 0, estimated: false };
@@ -229,7 +229,11 @@ export function promptUsageLine(data: PromptUsage): string {
   const usd = data.usd > 0 && data.usd < 0.0001 ? "<$0.0001" : `$${data.usd.toFixed(4)}`;
   const window = typeof data.accountDelta === "number" && Number.isFinite(data.accountDelta)
     ? `5h ${percent(data.accountDelta)}%` : "5h —";
-  return `In ${shortenNumber(data.input)} · Out ${shortenNumber(data.output)} · ${data.estimated ? "~" : ""}${usd} · ${window}`;
+  const seconds = typeof data.elapsedMs === "number" && Number.isFinite(data.elapsedMs)
+    ? Math.max(0, Math.round(data.elapsedMs / 1000)) : undefined;
+  const elapsed = seconds === undefined ? "" : seconds < 60 ? ` · ${seconds}s` :
+    ` · ${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `In ${shortenNumber(data.input)} · Out ${shortenNumber(data.output)} · ${data.estimated ? "~" : ""}${usd} · ${window}${elapsed}`;
 }
 
 const plain = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, " ");
@@ -251,7 +255,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   let agyQuery: Promise<void> | undefined;
   let agyProblem = "";
   let working = false;
-  let promptStart: { offset: number; before?: Quota; after?: Quota } | undefined;
+  let promptStart: { offset: number; startedAt: number; before?: Quota; after?: Quota } | undefined;
   let widthTools: WidthTools | undefined;
   pi.registerEntryRenderer?.<PromptUsage>(usageEntry, (entry, _options, theme) => ({
     render(width) {
@@ -475,12 +479,13 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
   pi.on("before_agent_start", async ({ systemPromptOptions }, ctx) => {
     handedOff = false;
     localQuotaApproval = undefined;
+    const startedAt = nowMs();
     const observeCodex = ctx.mode === "tui" && ctx.model?.provider === chatgptProvider;
     const now = observeCodex ? await refreshCodex() : undefined;
     if (ctx.mode === "tui" && !promptStart) {
       const entries = ctx.sessionManager?.getEntries?.();
       const before = now !== undefined ? currentQuota(snapshots.chatgpt, "5h", now) : undefined;
-      if (entries) promptStart = { offset: entries.length,
+      if (entries) promptStart = { offset: entries.length, startedAt,
         before: before && now !== undefined && now - before.observedAt <= 15 * minute ? before : undefined };
     }
     const tools = systemPromptOptions.selectedTools;
@@ -570,7 +575,7 @@ export default function (pi: ExtensionAPI, loadWidthTools: () => Promise<WidthTo
     promptStart = undefined;
     if (!start || ctx.mode !== "tui") return;
     const usage = promptUsage(ctx.sessionManager.getEntries().slice(start.offset), start.before, start.after);
-    if (usage) pi.appendEntry(usageEntry, usage);
+    if (usage) pi.appendEntry(usageEntry, { ...usage, elapsedMs: nowMs() - start.startedAt });
   });
   pi.on("model_select", () => redrawFooter());
   pi.on("thinking_level_select", () => redrawFooter());
