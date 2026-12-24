@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 .DS_Store
 *.bak
+/rtx_5080_local_llm_training_server_handoff.md

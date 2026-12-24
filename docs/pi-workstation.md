@@ -29,6 +29,19 @@ The installer fills missing settings, links shared skills, and adds Readline bin
 
 After each prompt, Pi adds a dim usage line with uncached input, output, and recorded USD cost (including cache charges) (`~` means estimated). `5h` shows only the observed share of the five-hour window used during the prompt, not the running total. It can include concurrent account activity; `—` means no comparable reading. The last figure is elapsed time, including tool calls and waits.
 
+### Local models on long tasks
+
+Start a fresh session or give the local model a short handoff before switching from a larger context. Ask it to work one tested increment at a time; keep a checkpoint of changed files, checks, and next steps. Read noisy logs in slices. With provider ID `rtx5080`, the installer configures compaction for these server slot sizes:
+
+| Model | Context | Compact above | Keep recent | Client output cap |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B | 131,072 | 98,304 | 16,384 | 16,384 |
+| Ternary-Bonsai-2.5-27B | 65,536 | 45,056 | 8,192 | 12,288 |
+
+The output cap is per response, not per task. Qwen thinking and visible output share that cap: the private client profile limits thinking to 1,024/2,048/4,096 tokens at low/high/xhigh. Use `/thinking off` for routine edits. `stopReason: length` with mostly thinking calls for a smaller thinking budget, not a larger context window. Keep endpoint and client credentials in your private `models.json`; the installer only sets compaction thresholds.
+
+### Footer
+
 The Pi footer groups current context (**Ctx**), session token totals (**In** and **Out**), and cost. **In** excludes separately reported cache tokens. **Out** counts generated tokens, including reasoning and tool calls, not just visible text. Model, effort, and speed sit opposite the workspace; account quotas sit opposite usage when there's room. **TPS avg** uses provider-reported output tokens (including reasoning) over active streaming time. It excludes the wait before the first token, tool execution, and aborted or buffered responses too short to measure. The average starts fresh when you open or reload Pi.
 
 Pi asks once per trusted Git project with a GitHub upstream whether to auto-push completed work. `/autopush` changes the choice or authorizes a different branch. Opt-in is for substantial, finished milestones, not questions, small edits, or intermediate turns. Pi queues one scoped commit with a description of what finished and which checks passed, then pushes after a successful turn from a clean, up-to-date checkout. It skips supervised/offline sessions, never force-pushes, and is separate from private Pi session sync.
