@@ -104,6 +104,7 @@ class PiInstallTests(unittest.TestCase):
         self.assertIn("pageDown", keys["tui.altScreen.nextPrompt"])
         self.assertEqual((self.home / ".config/kitty/agent-palette.conf").resolve(), ROOT / "configs/kitty-agent.conf")
         self.assertTrue((self.agent / "extensions/transcript-view.ts").is_file())
+        self.assertEqual((self.agent / "extensions/reading-view.ts").resolve(), ROOT / "pi/reading-view.ts")
         self.assertTrue((self.agent / "extensions/hex-dictation-status.ts").is_symlink())
         self.assertEqual(set(json.loads(self.agy.read_text())["mcpServers"]), {"pi-partner", "unrelated"})
         self.assertNotIn("[installed]", self.invoke("--apply"))

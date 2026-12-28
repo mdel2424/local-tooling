@@ -43,6 +43,12 @@ The Uncensored IQ3_XS variant is a separate ~34.4 GiB GGUF profile. The router r
 
 The output cap is per response, not per task. Qwen thinking and visible output share that cap: the private client profiles limit thinking to 1,024/2,048/4,096 tokens at low/high/xhigh. Use `/thinking off` for routine edits. If a response hits its length limit while mostly thinking, lower the thinking budget. On another machine, merge only `providers.rtx5080` from the private client template into `~/.pi/agent/models.json` and verify the models with `/model`. The installer sets compaction thresholds, not the endpoint or model entries. Keep the endpoint and credentials out of Git.
 
+### Reading long replies
+
+Use `/read` to open the latest assistant reply on the current branch in a centered Markdown reader. The text wraps at 66 terminal cells on a large screen and adapts to smaller panes. The reader follows Pi’s light or dark appearance with a soft neutral background; it leaves the transcript and prompt unchanged.
+
+Scroll with **↑/↓**, **Page Up/Down**, **Space**, or the mouse wheel in fullscreen Pi. **Home/End** jump to either end; **Esc** or **q** closes the reader. Use `/read wide` for dense tables or code. This is a local view and makes no model request.
+
 ### Footer
 
 The Pi footer groups current context (**Ctx**), session token totals (**In** and **Out**), and cost. **In** excludes separately reported cache tokens. **Out** counts generated tokens, including reasoning and tool calls, not just visible text. Model, effort, and speed sit opposite the workspace; account quotas sit opposite usage when there's room. **TPS avg** uses provider-reported output tokens (including reasoning) over active streaming time. It excludes the wait before the first token, tool execution, and aborted or buffered responses too short to measure. The average starts fresh when you open or reload Pi.
