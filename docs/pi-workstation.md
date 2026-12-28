@@ -45,9 +45,11 @@ The output cap is per response, not per task. Qwen thinking and visible output s
 
 ### Reading long replies
 
-Use `/read` to open the latest assistant reply on the current branch in a centered Markdown reader. The text wraps at 66 terminal cells on a large screen and adapts to smaller panes. The reader follows Pi’s light or dark appearance with a soft neutral background; it leaves the transcript and prompt unchanged.
+Use `/read` to open the latest reply in a centered 66-column Markdown reader. It follows Pi’s light or dark appearance. Fenced blocks have their own surface and language label. Pi renders supported LaTeX as terminal Unicode, including stacked fractions and matrices. Unsupported or oversized display math stays readable as source; this is not a browser typesetter.
 
-Scroll with **↑/↓**, **Page Up/Down**, **Space**, or the mouse wheel in fullscreen Pi. **Home/End** jump to either end; **Esc** or **q** closes the reader. Use `/read wide` for dense tables or code. This is a local view and makes no model request.
+**Page Up/Down** scrolls within a reply; **↑/↓**, **Space**, and the fullscreen mouse wheel also scroll. The right-hand scrollbar tracks your place. Use **←/→** or click **‹/›** in fullscreen Pi to move between replies on the current branch (one per user turn). **Home/End** jump to either end of the current reply. Press **W** to switch widths or start with `/read wide`. **Esc** or **q** closes it. The reader is local and leaves the transcript unchanged.
+
+The extension also adds a global Pi prompt guideline for longer answers: short paragraphs, descriptive headings, triple-backtick fences, `\(...\)` for inline math, and `$$` on separate lines for display math. It does not replace your system prompt or override requested formats.
 
 ### Footer
 
