@@ -97,6 +97,13 @@ def pull_pi_best_effort(pi_root: Path, *, detach: bool = False) -> None:
         )
 
 
+def agy_sync_index(async_sync) -> Path | None:
+    gitdir = getattr(async_sync, "gitdir", None)
+    if gitdir is not None and gitdir.is_dir() and not os.environ.get("AGYSYNC_DISABLE"):
+        return gitdir.parent / "index.json"
+    return None
+
+
 def pull_agy_best_effort(async_sync, *, detach: bool = True) -> None:
     if async_sync is None or os.environ.get("AGYSYNC_DISABLE"):
         return
@@ -242,6 +249,7 @@ class UnifiedPickerController:
                 self.agy_data_dir,
                 current_cwd=self.current_cwd,
                 include_internal=self.include_internal,
+                sync_index=agy_sync_index(self.async_sync),
             )
             hidden = self.aresume_mod.archive_state(self.agy_archive_db)
         except Exception as exc:  # noqa: BLE001
@@ -864,7 +872,8 @@ def main(argv: list[str] | None = None) -> int:
             ago = pi_picker.relative_age(item.worked_at, now) if item.worked_at else "—"
             print(f"{ago:<10}  {item.name:<22}  {item.summary or item.last_message or '—'}  ({item.cwd})")
         print("\n=== Antigravity ===")
-        agy_items = aresume_mod.load_sessions(agy_data_dir, current_cwd=current, include_internal=opts["include_internal"])
+        agy_items = aresume_mod.load_sessions(agy_data_dir, current_cwd=current,
+                                             include_internal=opts["include_internal"], sync_index=agy_sync_index(async_sync))
         aresume_mod.print_list(
             agy_items,
             aresume_mod.archive_state(agy_archive_db),

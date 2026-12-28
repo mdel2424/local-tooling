@@ -69,7 +69,7 @@ class SyncTests(unittest.TestCase):
         self.a.pull()
         self.assertTrue((self.a.root / beta).is_file())
 
-    def test_nonoverlap_rebases_same_session_divergence_does_not(self):
+    def test_nonoverlap_rebases(self):
         self.session(self.a, "initial")
         self.a.push()
         self.b.pull()
@@ -78,13 +78,45 @@ class SyncTests(unittest.TestCase):
         self.a.push()
         self.b.push()
         self.a.pull()
-        self.session(self.a, "initial", "first device")
-        local = self.session(self.b, "initial", "second device")
+        self.assertEqual(self.a.rev("HEAD"), self.b.rev("HEAD"))
+        self.assertEqual(len(picker.list_sessions(self.a.root)), 3)
+
+    def test_divergence_keeps_newest_work_and_archives_both_losers(self):
+        local_wins = self.session(self.a, "local-wins")
+        remote_wins = self.session(self.a, "remote-wins")
         self.a.push()
-        with self.assertRaisesRegex(psync.SyncError, "changed on both devices: initial"):
-            self.b.push()
-        self.assertIn("second device", (self.b.root / local).read_text())
-        self.assertIn("first device", self.b.text("show", f"origin/main:{local}"))
+        self.b.pull()
+
+        def work(repo, path, hour, prompt):
+            with (repo.root / path).open("a") as stream:
+                stamp = f"2026-12-05T{hour:02}:00:00Z"
+                stream.write(json.dumps({"type": "message", "timestamp": stamp,
+                                         "message": {"role": "user", "content": prompt}}) + "\n")
+
+        work(self.a, local_wins, 10, "Older remote")
+        with (self.a.root / local_wins).open("a") as stream:
+            stream.write(json.dumps({"type": "custom", "customType": "workspace-summary",
+                                     "timestamp": "2026-12-05T23:00:00Z"}) + "\n")
+            stream.write(json.dumps({"type": "compaction", "timestamp": "2026-12-05T23:01:00Z"}) + "\n")
+        work(self.a, remote_wins, 12, "Newer remote")
+        work(self.b, local_wins, 11, "Newer local")
+        work(self.b, remote_wins, 9, "Older local")
+        old = {(self.a.root / local_wins).read_bytes(), (self.b.root / remote_wins).read_bytes()}
+        nonlocal_path = self.session(self.a, "only-remote")
+        local_path = self.session(self.b, "only-local")
+        self.a.push()
+        self.assertEqual(self.b.push(), psync.PushResult.PUSHED)
+        self.a.pull()
+        self.assertEqual(self.a.rev("HEAD"), self.b.rev("HEAD"))
+        for repo in (self.a, self.b):
+            self.assertEqual(picker.session_info(repo.root / local_wins).last_message, "Newer local")
+            self.assertEqual(picker.session_info(repo.root / remote_wins).last_message, "Newer remote")
+            self.assertTrue((repo.root / local_path).is_file())
+            self.assertTrue((repo.root / nonlocal_path).is_file())
+        backups = list(self.b.conflict_dir.rglob("*.jsonl"))
+        self.assertEqual({p.read_bytes() for p in backups}, old)
+        self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in backups))
+        self.assertEqual(self.b.push(), psync.PushResult.CURRENT)
 
     def test_stash_only_transcripts_before_fast_forward(self):
         path = self.session(self.a, "initial")
@@ -674,6 +706,21 @@ class PickerTests(unittest.TestCase):
                 self.assertNotIn(b"\n", row)
                 text = picker.ANSI.sub("", row.decode().split("\t")[1])
                 self.assertEqual(sum(map(picker.display_width, text)), sum(widths) + 3 * len(picker.COLUMN_GAP))
+
+    def test_pi_last_message_follows_persisted_branch_not_last_raw_prompt(self):
+        entries = [
+            {"type": "session", "id": "tree", "cwd": "/work", "timestamp": "2026-12-05T08:00:00Z"},
+            {"type": "message", "id": "one", "parentId": None, "timestamp": "2026-12-05T09:00:00Z",
+             "message": {"role": "user", "content": "Active branch"}},
+            {"type": "message", "id": "two", "parentId": "one", "timestamp": "2026-12-05T10:00:00Z",
+             "message": {"role": "user", "content": "Other branch"}},
+            {"type": "custom", "id": "three", "parentId": "one", "timestamp": "2026-12-05T11:00:00Z"},
+        ]
+        raw = "".join(json.dumps(e) + "\n" for e in entries).encode()
+        row, activity = picker.inspect_session(io.BytesIO(raw), Path("fixture.jsonl"))
+        self.assertEqual(row.last_message, "Active branch")
+        self.assertEqual(row.worked_at, picker.timestamp("2026-12-05T10:00:00Z"))
+        self.assertEqual(activity, (row.worked_at, 2))
 
     def test_fixed_columns_fit_wide_and_narrow_terminals_with_unicode(self):
         for columns in (30, 50, 80, 120):

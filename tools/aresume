@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlparse
 CANCELLED = 1
 UNAVAILABLE = 2
 COLUMN_GAP = "  "
-TAIL_READ_BYTES = 96 * 1024
+TAIL_READ_BYTES = 512 * 1024
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 TALKER_USER_RE = re.compile(r'^\[[^\]]+\]\s+user:\s*"(.*)"\s*$', re.MULTILINE)
@@ -89,8 +89,9 @@ def parse_timestamp(value: str | None) -> float:
     if normalized.endswith("Z"):
         normalized = normalized[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(normalized).timestamp()
-    except ValueError:
+        dt = datetime.fromisoformat(normalized)
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    except (ValueError, OSError, OverflowError):
         return 0.0
 
 
@@ -154,7 +155,7 @@ def relative_age(activity: float, now: float) -> str:
         return f"{minutes // 60}h ago"
     if minutes < 30 * 24 * 60:
         return f"{minutes // (24 * 60)}d ago"
-    return datetime.fromtimestamp(activity).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(activity, timezone.utc).strftime("%Y-%m-%d")
 
 
 def extract_user_text(raw_content: str) -> str:
@@ -208,31 +209,52 @@ def is_automated_session(cwd: str, title: str, preview: str, first_user: str = "
     return False
 
 
-def last_user_message_from_transcript(transcript_path: Path) -> str:
+def transcript_preview(transcript_path: Path) -> tuple[str, float]:
     try:
-        size = transcript_path.stat().st_size
-        if size <= 0:
-            return ""
         with transcript_path.open("rb") as f:
-            if size > TAIL_READ_BYTES:
-                f.seek(size - TAIL_READ_BYTES)
-                f.readline()  # discard partial first line
-            chunk = f.read()
+            start = max(0, f.seek(0, os.SEEK_END) - TAIL_READ_BYTES)
+            f.seek(start)
+            chunk = f.read(TAIL_READ_BYTES)
     except OSError:
-        return ""
+        return "", 0.0
 
-    for raw in reversed(chunk.splitlines()):
-        if b'"USER_INPUT"' not in raw:
-            continue
+    last, worked = "", 0.0
+    lines = chunk.splitlines()
+    for raw in reversed(lines[1:] if start else lines):
         try:
             entry = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
-        if entry.get("type") == "USER_INPUT" and entry.get("source") in (None, "USER_EXPLICIT"):
-            text = extract_user_text(entry.get("content", ""))
-            if text:
-                return text
-    return ""
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("type")
+        if kind in ("USER_INPUT", "PLANNER_RESPONSE"):
+            worked = max(worked, parse_timestamp(entry.get("created_at")))
+        if not last and kind == "USER_INPUT" and entry.get("source") in (None, "USER_EXPLICIT"):
+            content = entry.get("content")
+            last = extract_user_text(content) if isinstance(content, str) else ""
+    return last, worked
+
+
+def read_sync_previews(index_path: Path | None) -> dict:
+    if index_path is not None:
+        try:
+            data = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+                return data["sessions"]
+        except (OSError, ValueError, RecursionError):
+            pass
+    return {}
+
+
+def choose_preview(index: dict, cid: str, last: str, worked: float) -> tuple[str, float]:
+    row = index.get(cid)
+    if isinstance(row, dict):
+        synced = row.get("worked_at")
+        if (isinstance(synced, (int, float)) and not isinstance(synced, bool) and
+                0 < synced <= 253402300799 and synced >= worked):
+            return clean_line(row.get("last_message")) or last, synced
+    return last, worked
 
 
 def make_workspace_labels(cwds: list[str]) -> dict[str, str]:
@@ -259,7 +281,9 @@ def load_sessions(
     *,
     current_cwd: str | None = None,
     include_internal: bool = False,
+    sync_index: Path | None = None,
 ) -> list[AgySession]:
+    synced = read_sync_previews(sync_index)
     meta_path = data_dir / "cache" / "conversation_metadata.json"
     last_path = data_dir / "cache" / "last_conversations.json"
     brain_dir = data_dir / "brain"
@@ -319,16 +343,10 @@ def load_sessions(
         if not preview and transcript.is_file():
             first_user = first_user_message_from_transcript(transcript)
         automated = is_automated_session(cwd, title, preview, first_user)
-        worked_at = max(
-            parse_timestamp(summary.get("UpdatedAt")),
-            parse_timestamp(rec.get("last_modified_time")),
-        )
-        if not worked_at and transcript.is_file():
-            try:
-                worked_at = transcript.stat().st_mtime
-            except OSError:
-                pass
-        last_msg = last_user_message_from_transcript(transcript) or preview or first_user
+        last_msg, logged_at = transcript_preview(transcript)
+        worked_at = max(logged_at, parse_timestamp(summary.get("UpdatedAt")),
+                        parse_timestamp(rec.get("last_modified_time")))
+        last_msg, worked_at = choose_preview(synced, cid, last_msg or preview or first_user, worked_at)
         if not title:
             title = preview or first_user or f"Session {cid[:8]}"
 
@@ -351,14 +369,9 @@ def load_sessions(
         if current_cwd is not None and os.path.realpath(cwd) != current_cwd:
             continue
         transcript = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
-        worked_at = 0.0
-        if transcript.is_file():
-            try:
-                worked_at = transcript.stat().st_mtime
-            except OSError:
-                pass
+        last_msg, worked_at = transcript_preview(transcript)
         first_user = first_user_message_from_transcript(transcript) if transcript.is_file() else ""
-        last_msg = last_user_message_from_transcript(transcript) or first_user
+        last_msg, worked_at = choose_preview(synced, cid, last_msg or first_user, worked_at)
         title = last_msg or f"Session {cid[:8]}"
         automated = is_automated_session(cwd, title, first_user, first_user)
         entries.append((cid, cwd, title, last_msg, worked_at, False, False, automated, 0))

@@ -267,7 +267,8 @@ class AgySync:
         self.git("push", "origin", f"refs/heads/{ARCHIVE_BRANCH}:refs/heads/{ARCHIVE_BRANCH}", check=False)
 
     def human_sessions(self) -> list:
-        all_sessions = self.aresume.load_sessions(self.data_dir, include_internal=False)
+        all_sessions = self.aresume.load_sessions(self.data_dir, include_internal=False,
+                                                 sync_index=self.repo_dir / "index.json")
         return [s for s in all_sessions if not s.automated]
 
     def pull(self) -> str:

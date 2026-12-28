@@ -203,13 +203,13 @@ def timestamp(value):
     return 0
 
 
-def records(stream):
-    while raw := stream.readline(MAX_LINE + 1):
-        if len(raw) <= MAX_LINE:
+def records(stream, *, max_line=MAX_LINE):
+    while raw := stream.readline(max_line + 1):
+        if len(raw) <= max_line:
             yield raw
         else:
             while raw and not raw.endswith(b"\n"):
-                raw = stream.readline(MAX_LINE + 1)
+                raw = stream.readline(max_line + 1)
             yield b""  # An oversized first line is not a valid header.
 
 

@@ -5,6 +5,7 @@ import argparse
 import contextlib
 from enum import IntEnum
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ import time
 
 import pi_session_archive as archive
 import pi_codex_archive as codex_archive
-from pi_session_picker import CODEX_HANDOFF
+from pi_session_picker import CODEX_HANDOFF, inspect_session
 
 CODEX_HANDOFF_ENV = "PSYNC_CODEX_HANDOFF_FD"
 
@@ -158,9 +159,11 @@ class Sync:
         self.progress_fd = progress_fd
         self.codex_handoff = None
 
-    def git(self, *args, check=True, input=None):
+    def git(self, *args, check=True, input=None, index=None):
         verb = 2 if args[0] == "-c" else 0
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        if index is not None:
+            env["GIT_INDEX_FILE"] = str(index)
         if args[verb] in {"fetch", "push"}:
             command = ["git", "-C", str(self.root), *args[:verb + 1], "--verbose", "--progress", *args[verb + 1:]]
             result = self.git_transfer(command, env)
@@ -387,6 +390,88 @@ class Sync:
                     if not valid:
                         raise SyncError(f"Outgoing commit {rev[:8]} includes a non-Pi blob: {path}")
 
+    def session_tree(self, ref):
+        tree = {}
+        for entry in self.paths("ls-tree", "-r", "-z", ref):
+            info, path = entry.split("\t", 1)
+            mode, kind, oid = info.split()
+            if session_id(path):
+                if kind != "blob" or mode not in {"100644", "100755"}:
+                    raise SyncError(f"Not a regular session in {ref[:8]}: {path}")
+                tree[path] = (mode, oid)
+        return tree
+
+    def conflict_blob(self, path, oid):
+        if int(self.text("cat-file", "-s", oid)) > MAX_SIZE:
+            raise SyncError(f"Conflicting session exceeds 95 MiB: {path}")
+        data = self.git("cat-file", "blob", oid).stdout
+        if not data.endswith(b"\n") or not self.valid_header(data.partition(b"\n")[0], path):
+            raise SyncError(f"Not a complete conflicting Pi transcript: {path}")
+        return data
+
+    @property
+    def conflict_dir(self):
+        return self.root.parent / "session-conflicts"
+
+    def archive_conflict(self, path, oid):
+        data = self.conflict_blob(path, oid)
+        codex_archive.private_dir(self.conflict_dir)
+        folder = self.conflict_dir / oid
+        codex_archive.private_dir(folder)
+        target = folder / Path(path).name
+        with tempfile.NamedTemporaryFile(dir=folder) as stream:
+            stream.write(data)
+            stream.flush()
+            try:
+                os.link(stream.name, target)
+            except FileExistsError:
+                if (target.is_symlink() or not target.is_file() or target.stat().st_mode & 0o077 or
+                        target.stat().st_size != len(data) or target.read_bytes() != data):
+                    raise SyncError(f"Cannot reuse conflict archive: {target}")
+
+    def merge_session_conflicts(self, base, head, remote, overlap):
+        """Build the merge in a scratch index; let Git protect the live checkout on fast-forward."""
+        local, upstream = self.session_tree(head), self.session_tree(remote)
+        changed = self.paths("diff", "--name-only", "--no-renames", "-z", base, head)
+        updates = {p: local.get(p) for p in changed if session_id(p) not in overlap}
+        candidates = {sid: set() for sid in overlap}
+        for tree in (local, upstream):
+            for path, (mode, oid) in tree.items():
+                if session_id(path) in candidates:
+                    candidates[session_id(path)].add((path, mode, oid))
+
+        def rank(candidate):
+            path, _mode, oid = candidate
+            parsed = inspect_session(io.BytesIO(self.conflict_blob(path, oid)), Path(path))
+            if not parsed:
+                raise SyncError(f"Cannot read work timestamps for {path}.")
+            # Equal timestamps prefer more conversation work, then a clone-independent tie-break.
+            return (*parsed[1], oid, path, candidate[1])
+
+        for versions in candidates.values():
+            if not versions:
+                continue
+            path, mode, oid = max(versions, key=rank)
+            for other, _mode, blob in sorted(versions):
+                if blob != oid:
+                    self.archive_conflict(other, blob)
+                updates[other] = None
+            updates[path] = (mode, oid)
+
+        with tempfile.TemporaryDirectory(prefix="psync-merge-") as scratch:
+            index = Path(scratch) / "index"
+            self.git("read-tree", remote, index=index)
+            entries = b"".join(
+                f"{mode} {oid}\t".encode() + os.fsencode(path) + b"\0"
+                for path, value in sorted(updates.items())
+                for mode, oid in [value or ("0", "0" * len(head))]
+            )
+            self.git("update-index", "-z", "--index-info", input=entries, index=index)
+            tree = self.git("write-tree", index=index).stdout.decode().strip()
+        merged = self.text("commit-tree", tree, "-p", head, "-p", remote, "-m", "Sync Pi sessions: keep newest work")
+        self.git("merge", "--ff-only", "--no-autostash", merged)
+        report(f"Resolved {len(overlap)} session conflict(s) by recorded work time. Recovery: {self.conflict_dir}")
+
     def push(self, message=None):
         self.require_clean_index()
         files = [path for path in self.changes() if session_id(path)]
@@ -420,14 +505,15 @@ class Sync:
                         return {session_id(p) for p in self.paths("diff", "--name-only", "--no-renames", "-z", old, new)} - {None}
                     overlap = ids(base, head) & ids(base, remote) & ids(head, remote)
                     if overlap:
-                        raise SyncError(f"Sessions changed on both devices: {', '.join(sorted(overlap))}. Both histories are intact.")
-                    try:
-                        self.git("rebase", "--no-autostash", remote)
-                    except SyncError:
-                        if any((self.gitdir / name).exists() for name in ("rebase-merge", "rebase-apply")):
-                            self.git("rebase", "--abort")
-                        raise
-                    head = self.rev("HEAD")
+                        self.merge_session_conflicts(base, head, remote, overlap)
+                    else:
+                        try:
+                            self.git("rebase", "--no-autostash", remote)
+                        except SyncError:
+                            if any((self.gitdir / name).exists() for name in ("rebase-merge", "rebase-apply")):
+                                self.git("rebase", "--abort")
+                            raise
+                    self.verify_outgoing(remote)
             self.git("-c", "push.followTags=false", "push", "-u", "origin", "refs/heads/main:refs/heads/main")
             if not remote:  # main now exists, so we can publish archive flags too.
                 self.archive_when_possible(head, upload=True)

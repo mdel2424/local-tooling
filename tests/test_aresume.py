@@ -139,6 +139,27 @@ class AresumeTests(unittest.TestCase):
             by_id["22222222-2222-2222-2222-222222222222"].workspace_label,
         )
 
+    def test_synced_preview_beats_stale_transcript_but_not_new_local_work(self):
+        cid = "11111111-1111-1111-1111-111111111111"
+        (self.data / "cache" / "conversation_metadata.json").write_text(json.dumps({"conversations": {
+            cid: {"summary": {"Title": "Test", "Preview": "First prompt", "UpdatedAt": "2026-12-13T09:00:00Z"}}
+        }}))
+        synced = self.mod.parse_timestamp("2026-12-13T10:00:00Z")
+        index = self.tmp / "index.json"
+        index.write_text(json.dumps({"sessions": {cid: {"worked_at": synced, "last_message": "Synced prompt"}}}))
+        transcript = self.write_transcript(cid, [{"type": "USER_INPUT", "content": "Older local prompt",
+                                                  "created_at": "2026-12-13T09:00:00Z"}])
+        os.utime(transcript, None)
+        stale = self.mod.load_sessions(self.data, sync_index=index)[0]
+        transcript.unlink()
+        absent = self.mod.load_sessions(self.data, sync_index=index)[0]
+        self.assertEqual((stale.last_message, stale.worked_at), ("Synced prompt", synced))
+        self.assertEqual((stale.last_message, stale.worked_at), (absent.last_message, absent.worked_at))
+        self.write_transcript(cid, [{"type": "USER_INPUT", "content": "New local work",
+                                     "created_at": "2026-12-13T11:00:00Z"}])
+        fresh = self.mod.load_sessions(self.data, sync_index=index)[0]
+        self.assertEqual((fresh.last_message, fresh.worked_at), ("New local work", synced + 3600))
+
     def test_archive_toggle_and_list_cli(self):
         ws = "/home/example/repo"
         cid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"

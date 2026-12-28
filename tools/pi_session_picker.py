@@ -2,7 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
@@ -21,6 +21,8 @@ UNAVAILABLE = 2
 CODEX_HANDOFF = b"codex-handoff\0"
 COLUMN_GAP = "  "
 SUMMARY_TYPE = "workspace-summary"
+PI_RECORD_LIMIT = 8 * MAX_LINE
+WORK_ROLES = ("user", "assistant", "toolResult", "bashExecution")
 PICKER_LABELS = ("SESSION", "SUMMARY", "LAST MESSAGE", "WORKED ON")
 
 
@@ -87,39 +89,51 @@ def message_preview(content):
     return "[Image]" if image else ""
 
 
+def inspect_session(stream, path):
+    """Return the picker row and a content-derived sync rank (no filesystem timestamps)."""
+    lines = records(stream, max_line=PI_RECORD_LIMIT)
+    header = read_object(next(lines, b""))
+    cwd = header.get("cwd")
+    if header.get("type") != "session" or not isinstance(cwd, str) or not cwd.startswith("/") or "\0" in cwd:
+        return None
+    name = summary = topic = last_message = ""
+    worked_at = timestamp(header.get("timestamp"))
+    work_entries = 0
+    last_by_id = {}
+    for raw in lines:
+        entry = read_object(raw)
+        kind = entry.get("type")
+        entry_id, parent = entry.get("id"), entry.get("parentId")
+        if isinstance(entry_id, str) and "parentId" in entry:
+            if parent is None:
+                last_message = ""
+            elif isinstance(parent, str):
+                last_message = last_by_id.get(parent, last_message)
+        if kind == "session_info":
+            name = short_title(entry.get("name"))
+        elif kind == "custom" and entry.get("customType") == SUMMARY_TYPE:
+            if isinstance(data := entry.get("data"), dict):
+                summary = summary_preview(data.get("text")) or summary
+        elif kind == "message" and isinstance(message := entry.get("message"), dict):
+            role = message.get("role")
+            if role in WORK_ROLES:
+                worked_at = max(worked_at, timestamp(entry.get("timestamp")), timestamp(message.get("timestamp")))
+                work_entries += 1
+            if role == "user" and (preview := message_preview(message.get("content"))):
+                last_message = preview
+                if preview != "[Image]" and len(preview) > len(topic) and len(topic) < 16:
+                    topic = summary_preview(preview)
+        if isinstance(entry_id, str):
+            last_by_id[entry_id] = last_message
+    return Session(path, cwd, name or short_title(Path(cwd).name) or "/", summary or topic,
+                   last_message, worked_at), (worked_at, work_entries)
+
+
 def session_info(path):
     try:
         with path.open("rb") as stream:
-            lines = records(stream)
-            header = read_object(next(lines, b""))
-            cwd = header.get("cwd")
-            if header.get("type") != "session" or not isinstance(cwd, str) or not cwd.startswith("/") or "\0" in cwd:
-                return None
-            name = summary = topic = last_message = ""
-            worked_at = timestamp(header.get("timestamp"))
-            for raw in lines:
-                # The picker only shows the saved summary and user text, never raw assistant or tool output.
-                if not any(key in raw for key in (b'"session_info"', b'"message"', b'"workspace-summary"', b'"compaction"')):
-                    continue
-                entry = read_object(raw)
-                kind = entry.get("type")
-                if kind == "session_info":
-                    name = short_title(entry.get("name"))
-                elif kind == "custom" and entry.get("customType") == SUMMARY_TYPE:
-                    if isinstance(data := entry.get("data"), dict):
-                        summary = summary_preview(data.get("text")) or summary
-                elif kind == "message" and isinstance(message := entry.get("message"), dict):
-                    role = message.get("role")
-                    if role in ("user", "assistant", "toolResult", "bashExecution"):
-                        worked_at = max(worked_at, timestamp(entry.get("timestamp")), timestamp(message.get("timestamp")))
-                    if role == "user":
-                        last_message = message_preview(message.get("content"))
-                        if last_message != "[Image]" and len(last_message) > len(topic) and len(topic) < 16:
-                            topic = summary_preview(last_message)
-                elif kind == "compaction":
-                    worked_at = max(worked_at, timestamp(entry.get("timestamp")))
-            return Session(path, cwd, name or short_title(Path(cwd).name) or "/", summary or topic,
-                           last_message, worked_at)
+            result = inspect_session(stream, path)
+            return result[0] if result else None
     except OSError:
         return None
 
@@ -181,7 +195,7 @@ def relative_age(activity, now):
         return f"{minutes // 60}h ago"
     if minutes < 30 * 24 * 60:
         return f"{minutes // (24 * 60)}d ago"
-    return datetime.fromtimestamp(activity).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(activity, timezone.utc).strftime("%Y-%m-%d")
 
 
 def table_row(values, widths, *, style=False):
