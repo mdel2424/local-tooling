@@ -36,9 +36,12 @@ Start a fresh session or give the local model a short handoff before switching f
 | Model | Context | Compact above | Keep recent | Client output cap |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B | 131,072 | 98,304 | 16,384 | 16,384 |
+| Qwen4-35B-A3B-Uncensored-IQ3_XS | 32,768 | 20,480 | 8,192 | 8,192 |
 | Ternary-Bonsai-2.5-27B | 65,536 | 45,056 | 8,192 | 12,288 |
 
-The output cap is per response, not per task. Qwen thinking and visible output share that cap: the private client profile limits thinking to 1,024/2,048/4,096 tokens at low/high/xhigh. Use `/thinking off` for routine edits. `stopReason: length` with mostly thinking calls for a smaller thinking budget, not a larger context window. Keep endpoint and client credentials in your private `models.json`; the installer only sets compaction thresholds.
+The Uncensored IQ3_XS variant is a separate ~34.4 GiB GGUF profile. The router runs it with Q8 KV cache and 24 MoE layers on CPU. Use the regular Qwen profile for longer context; start a fresh session or use a short handoff for the 32k variant.
+
+The output cap is per response, not per task. Qwen thinking and visible output share that cap: the private client profiles limit thinking to 1,024/2,048/4,096 tokens at low/high/xhigh. Use `/thinking off` for routine edits. If a response hits its length limit while mostly thinking, lower the thinking budget. On another machine, merge only `providers.rtx5080` from the private client template into `~/.pi/agent/models.json` and verify the models with `/model`. The installer sets compaction thresholds, not the endpoint or model entries. Keep the endpoint and credentials out of Git.
 
 ### Footer
 

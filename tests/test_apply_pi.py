@@ -90,6 +90,7 @@ class PiInstallTests(unittest.TestCase):
                 "modelOverrides": {
                     "openai-codex/gpt-6.2-sol": {"reserveTokens": 250000, "keepRecentTokens": 24000},
                     "rtx5080/Qwen4-35B-A3B": {"reserveTokens": 32768, "keepRecentTokens": 16384},
+                    "rtx5080/Qwen4-35B-A3B-Uncensored-IQ3_XS": {"reserveTokens": 12288, "keepRecentTokens": 8192},
                     "rtx5080/Ternary-Bonsai-2.5-27B": {"reserveTokens": 20480, "keepRecentTokens": 8192},
                 },
             },
