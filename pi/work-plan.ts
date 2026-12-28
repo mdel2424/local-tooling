@@ -6,23 +6,24 @@ type Step = { step: string; status: Status };
 type Plan = Step[];
 type Truncate = typeof import("@earendil-works/pi-tui").truncateToWidth;
 const key = "workstation-work-plan";
+const scopeGuidance = "A new user instruction arrived during this run. Recheck the scope before continuing. If it materially changes multi-step work, use update_plan with the next real tool calls to revise obsolete steps and preserve verified work that still applies. If there is no plan, create one only for substantial work. For minor corrections that do not change the steps, leave the plan alone.";
 
 const markers = {
   pending: ["○", "dim"], in_progress: ["›", "accent"], completed: ["✓", "success"], blocked: ["!", "warning"],
 } as const;
 
 export function renderPlan(plan: Plan, width: number, compact: boolean, settled: boolean,
-    theme: Pick<Theme, "fg" | "bold">, clip: Truncate): string[] {
+    theme: Pick<Theme, "fg" | "bold">, clip: Truncate, reviewing = false): string[] {
   if (!plan.length || width < 1) return [];
   const done = plan.filter(({ status }) => status === "completed").length;
   const active = plan.find(({ status }) => status === "blocked" || status === "in_progress");
-  const phase = done === plan.length ? " · Complete" : settled ? " · Paused" : "";
+  const phase = reviewing ? " · Reviewing scope" : done === plan.length ? " · Complete" : settled ? " · Paused" : "";
   const header = ` ${theme.bold("Plan")} ${theme.fg("muted", `${done}/${plan.length}${phase}`)}`;
   const item = ({ step, status }: Step) => {
     const [glyph, color] = markers[status];
     return `${theme.fg(color, glyph)} ${theme.fg(status === "completed" ? "muted" : "text", step)}`;
   };
-  return (compact ? [header + (active ? ` · ${item(active)}` : "")] : [header, ...plan.map((s) => ` ${item(s)}`)])
+  return (compact ? [header + (active && !reviewing ? ` · ${item(active)}` : "")] : [header, ...plan.map((s) => ` ${item(s)}`)])
     .map((line) => clip(line, width));
 }
 
@@ -30,6 +31,8 @@ export default async function workPlan(pi: ExtensionAPI) {
   const [{ Type }, { truncateToWidth }] = await Promise.all([import("typebox"), import("@earendil-works/pi-tui")]);
   let plan: Plan = [];
   let settled = false;
+  let reviewing = false;
+  let input: "idle" | "initial" | "running" = "idle";
   let expanded: boolean | undefined;
   let redraw: (() => void) | undefined;
   let rows = () => 0;
@@ -44,7 +47,7 @@ export default async function workPlan(pi: ExtensionAPI) {
       redraw = () => tui.requestRender();
       rows = () => tui.terminal.rows;
       return {
-        render: (width) => renderPlan(plan, width, !isExpanded(), settled, theme, truncateToWidth),
+        render: (width) => renderPlan(plan, width, !isExpanded(), settled, theme, truncateToWidth, reviewing),
         invalidate() {},
         dispose: () => { redraw = undefined; },
       };
@@ -75,18 +78,41 @@ export default async function workPlan(pi: ExtensionAPI) {
       if (ctx.mode === "tui") {
         plan = clean;
         settled = false;
+        reviewing = false;
         update(ctx);
       }
       return { content: [{ type: "text", text: "Plan updated." }], details: {} };
     },
   });
   pi.on("before_agent_start", ({ messageType }, ctx) => {
+    input = messageType === "user" ? "initial" : "running";
+    reviewing = false;
     if (messageType !== "user" || !plan.length) return;
     plan = [];
     expanded = undefined;
     update(ctx);
   });
+  pi.on("message_start", ({ message }, ctx) => {
+    if (ctx.mode !== "tui" || message.role !== "user" || input === "idle") return;
+    if (input === "initial") { input = "running"; return; }
+    // Work from delivered input, not the queue: the user may edit or cancel a queued steer.
+    if (reviewing || !pi.getActiveTools().includes("update_plan")) return;
+    reviewing = true;
+    if (plan.length) update(ctx);
+  });
+  pi.on("context_with_system", ({ messages }, ctx) => {
+    if (!reviewing || ctx.mode !== "tui" || messages[0]?.role !== "system") return;
+    // Scope this reminder to the next response; keep the user's text and cached prefix intact.
+    return { messages: [...messages, { role: "system", content: scopeGuidance, timestamp: Date.now() }] };
+  });
+  pi.on("turn_end", ({ outcome }, ctx) => {
+    if (!reviewing || outcome !== "completed") return;
+    reviewing = false;
+    if (plan.length) update(ctx);
+  });
   pi.on("agent_settled", (_event, ctx) => {
+    input = "idle";
+    reviewing = false;
     settled = true;
     expanded = undefined;
     if (plan.length) update(ctx);

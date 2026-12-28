@@ -18,6 +18,11 @@ test("plan presents an ordered checklist or a single-line progress row", () => {
   assert.equal(renderPlan(plan, 16, true, false, theme, clip)[0].length, 16);
 });
 
+test("reviewing a steer labels the existing checklist without promoting or losing steps", () => {
+  assert.deepEqual(renderPlan(plan, 80, true, false, theme, clip, true), [" Plan 1/3 · Reviewing scope"]);
+  assert.match(renderPlan(plan, 80, false, false, theme, clip, true)[1], /✓ Inspect the current flow/);
+});
+
 test("settling a turn does not mark unfinished work complete", () => {
   assert.match(renderPlan(plan, 80, true, true, theme, clip)[0], /1\/3 · Paused/);
   const done = plan.map((s) => ({ ...s, status: "completed" }));
