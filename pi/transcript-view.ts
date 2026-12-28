@@ -25,7 +25,30 @@ function toolDetail(args: unknown): string {
 
 type Prompt = { row: number; text: string; component: Component };
 type PromptJump = { index: number; component: Component; top: number; height: number };
-type ChildLines = { children: readonly Component[]; parts: readonly (readonly string[])[]; lines: readonly string[] };
+type FlatChildLines = { children: readonly Component[]; parts: readonly (readonly string[])[]; lines: readonly string[] };
+type IndexedChildLines = {
+  children: readonly Component[];
+  entries: readonly ({ kind: "lines"; lines: readonly string[] } | { kind: "nested"; childLines: IndexedChildLines })[];
+  height: number;
+  joinLines(): readonly string[];
+};
+
+function collectIndexedPrompts(layout: IndexedChildLines, row: number, prompts: Prompt[]) {
+  if (!Array.isArray(layout.children) || !Array.isArray(layout.entries) ||
+      layout.children.length !== layout.entries.length) return;
+  for (const [i, child] of layout.children.entries()) {
+    const part = layout.entries[i];
+    if (part?.kind === "nested" && Number.isSafeInteger(part.childLines?.height)) {
+      collectIndexedPrompts(part.childLines, row, prompts);
+      row += part.childLines.height;
+    } else if (part?.kind === "lines" && Array.isArray(part.lines)) {
+      collectPrompts(child, part.lines, row, prompts);
+      row += part.lines.length;
+    } else {
+      return;
+    }
+  }
+}
 
 function collectPrompts(component: Component, lines: readonly string[], row: number, prompts: Prompt[]) {
   if (component instanceof UserMessageComponent || component instanceof SkillInvocationMessageComponent) {
@@ -35,8 +58,14 @@ function collectPrompts(component: Component, lines: readonly string[], row: num
   }
   // Only walk plain containers whose cached line ranges match the rendered transcript.
   if (component.constructor !== Container) return;
-  const layout = (component as Component & { childLines?: ChildLines }).childLines;
-  if (layout?.lines !== lines || !Array.isArray(layout.children) || !Array.isArray(layout.parts) ||
+  const layout = (component as Component & { childLines?: FlatChildLines | IndexedChildLines }).childLines;
+  if (!layout) return;
+  if ("entries" in layout) {
+    // Pi 1.12 keeps nested line ranges lazy. Match the root snapshot, then walk only the cached ranges.
+    if (typeof layout.joinLines === "function" && layout.joinLines() === lines) collectIndexedPrompts(layout, row, prompts);
+    return;
+  }
+  if (layout.lines !== lines || !Array.isArray(layout.children) || !Array.isArray(layout.parts) ||
       layout.children.length !== layout.parts.length) return;
   for (const [i, child] of layout.children.entries()) {
     const part = layout.parts[i];

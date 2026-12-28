@@ -16,6 +16,7 @@ import unittest
 
 PI = Path.home() / ".pi/agent/bin/pi"
 EXTENSION = Path(__file__).resolve().parents[1] / "pi/transcript-view.ts"
+READER = EXTENSION.with_name("reading-view.ts")
 PINNED = re.compile("│ You: Test prompt (\\d+)\\b".encode())
 PROMPT = re.compile(rb"Test prompt (\d+)\b")
 SGR = re.compile(rb"\x1b\[[0-9;:]*m")
@@ -41,7 +42,7 @@ class TranscriptNavigationTests(unittest.TestCase):
 
         # Several prompts share the end of the viewport; the early ones have tall responses.
         for number, size in enumerate((32, 35, 32, 35, 32), start=1):
-            append(role="user", content=f"Test prompt {number}")
+            append(role="user", content=f"Test prompt {number}\n\n" + "A prompt that reflows when the terminal narrows. " * 3)
             append(role="assistant", provider="openai", api="openai-responses", model="fixture", stopReason="stop",
                    content=[dict(type="text", text="\n".join(f"Paragraph {number}.{i}" for i in range(size)))],
                    usage=dict(input=1, output=1, cacheRead=0, cacheWrite=0, totalTokens=2, cost=dict(total=0)))
@@ -54,7 +55,7 @@ class TranscriptNavigationTests(unittest.TestCase):
         if not pid:
             os.chdir(root)
             os.execve(PI, [str(PI), "--offline", "--no-approve", "--tui-mode", "fullscreen", "--use-theme", "dark",
-                           "-e", str(EXTENSION), "--session", str(session)], env)
+                           "-e", str(EXTENSION), "-e", str(READER), "--session", str(session)], env)
 
         def wait_for(pattern, expected, *, no_pin=False):
             output = bytearray()
@@ -80,6 +81,12 @@ class TranscriptNavigationTests(unittest.TestCase):
 
         try:
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 75, 0, 0))
+            wait_for(PINNED, b"5")
+            os.write(fd, b"/read\r")
+            wait_for(re.compile(rb"(Reading view)"), b"Reading view")
+            os.write(fd, b"q")
+            wait_for(PINNED, b"5")
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 52, 0, 0))
             wait_for(PINNED, b"5")
             for key, order in ((b"\x1b[5~", (4, 3, 2, 1)), (b"\x1b[6~", (2, 3, 4, 5))):
                 for expected in order:
