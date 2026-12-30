@@ -14,8 +14,10 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +25,10 @@ import tempfile
 import time
 
 MAX_DB_SIZE = 95 * 1024 * 1024
+GIT_TIMEOUT = 30
+EXIT_WAIT = 1.5
+EXIT_DEFERRED = 10
+SQLITE_BACKUP_TIMEOUT = 5
 ARCHIVE_BRANCH = "aresume-archive"
 ARCHIVE_BLOB = "archive.json"
 REPO_NAME_RE = re.compile(r"[\w-]+/[\w.-]+", re.ASCII)
@@ -80,7 +86,13 @@ def sqlite_snapshot(src: Path, dst: Path) -> None:
     try:
         with closing(sqlite3.connect(src, timeout=2.0)) as sconn:
             with closing(sqlite3.connect(tmp_path, timeout=2.0)) as dconn:
-                sconn.backup(dconn)
+                deadline = time.monotonic() + SQLITE_BACKUP_TIMEOUT
+
+                def check_deadline(_status, _remaining, _total):
+                    if time.monotonic() >= deadline:
+                        raise sqlite3.OperationalError("SQLite snapshot timed out")
+
+                sconn.backup(dconn, pages=256, progress=check_deadline, sleep=0.05)
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, dst)
     except Exception:
@@ -191,13 +203,22 @@ class AgySync:
             os.close(fd)
 
     def git(self, *args: str, check: bool = True, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(
-            ["git", "-C", str(self.repo_dir), *args],
-            input=input_bytes,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=check,
-        )
+        cmd = ["git", "-C", str(self.repo_dir), *args]
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env) as git:
+            try:
+                stdout, stderr = git.communicate(input_bytes, timeout=GIT_TIMEOUT)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(git.pid, signal.SIGKILL)
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                raise SyncError(f"git {args[0]} timed out after {GIT_TIMEOUT}s") from None
+        result = subprocess.CompletedProcess(cmd, git.returncode, stdout, stderr)
+        if check:
+            result.check_returncode()
+        return result
 
     def verify_repo(self) -> None:
         if not self.gitdir.exists():
@@ -271,9 +292,9 @@ class AgySync:
                                                  sync_index=self.repo_dir / "index.json")
         return [s for s in all_sessions if not s.automated]
 
-    def pull(self) -> str:
+    def pull(self, *, nonblocking: bool = False) -> str:
         self.verify_repo()
-        with self.lock("git"):
+        with self.lock("git", nonblocking=nonblocking):
             fetch = self.git("fetch", "origin", check=False)
             if fetch.returncode != 0:
                 raise SyncError(fetch.stderr.decode(errors="replace").strip() or "git fetch failed")
@@ -385,9 +406,11 @@ class AgySync:
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, meta_path)
 
-    def push(self, message: str | None = None) -> str:
+    def push(self, message: str | None = None, *, require_idle: bool = False) -> str:
         self.verify_repo()
-        with self.lock("git"):
+        with self.lock("git"), contextlib.ExitStack() as active:
+            if require_idle:
+                active.enter_context(self.lock("active", nonblocking=True))
             sessions = self.human_sessions()
             conv_src_dir = self.data_dir / "conversations"
             conv_dst_dir = self.repo_dir / "conversations"
@@ -438,7 +461,7 @@ class AgySync:
                 json.dumps({"format": 1, "sessions": index_sessions}, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
-            self.git("add", "conversations", "index.json")
+            self.git("add", "-A", "--", "conversations", "index.json")
             if (self.repo_dir / ".gitignore").exists():
                 self.git("add", ".gitignore")
             status = self.git("status", "--porcelain").stdout.strip()
@@ -446,10 +469,16 @@ class AgySync:
             if status:
                 commit_msg = message or f"Sync Antigravity sessions ({snapshotted} updated)"
                 self.git("commit", "-m", commit_msg)
+            active.close()  # New AGY sessions need not wait for the upload.
+            # A failed upload can leave a clean checkout with unpublished commits.
+            upstream = "refs/remotes/origin/main"
+            has_upstream = self.git("rev-parse", "--verify", upstream, check=False).returncode == 0
+            if not has_upstream or self.git("rev-list", "-1", f"{upstream}..HEAD").stdout.strip():
                 push_res = self.git("push", "-u", "origin", "main", check=False)
                 if push_res.returncode != 0:
                     raise SyncError(push_res.stderr.decode(errors="replace").strip() or "git push failed")
-                pushed_msg = f"Pushed {snapshotted} updated conversation(s)."
+                pushed_msg = (f"Pushed {snapshotted} updated conversation(s)." if status
+                              else "Pushed previously saved commits.")
 
             self.sync_archive_branch([s.session_id for s in sessions], push=True)
             notes = []
@@ -459,17 +488,35 @@ class AgySync:
                 notes.append(f"skipped {skipped_large} >95 MiB")
             return pushed_msg + (f" ({', '.join(notes)})" if notes else "")
 
-    def sync_on_exit(self) -> int:
-        # Both the wrapper and agy inherit the pipe write end; EOF means both have exited.
-        sys.stdin.buffer.read()
+    def sync_on_exit(self, *fds: int) -> int:
+        if not fds:
+            # Let any launches from the old wrapper finish across a tooling update.
+            sys.stdin.buffer.read()
+        else:
+            control_fd, active_fd = fds
+            try:
+                with socket.socket(fileno=control_fd) as control:
+                    marker, pidfds, _, _ = socket.recv_fds(control, 1, 1)
+                    if pidfds:
+                        try:
+                            # Wait for the direct AGY process even if its wrapper was killed.
+                            poll = select.poll()
+                            poll.register(pidfds[0], select.POLLIN)
+                            poll.poll()
+                        finally:
+                            os.close(pidfds[0])
+                    if marker == b"P":
+                        marker = control.recv(1)
+                    if not pidfds and marker != b"D":
+                        return 0  # Without a pidfd, require a confirmed exit.
+            finally:
+                os.close(active_fd)
         try:
-            with self.lock("active", nonblocking=True):
-                msg = self.push()
-                report(msg)
-                return 0
+            report(self.push(require_idle=True))
+            return 0
         except BlockingIOError:
             report("another wrapped agy session is open; deferring push.")
-            return 0
+            return EXIT_DEFERRED
         except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             report(f"exit push failed ({exc}); retry `async push` later.")
             return 1
@@ -480,7 +527,7 @@ class AgySync:
             os.execv(cmd[0], cmd)
 
         with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as live:
-            # Match exit sync: take active first; pull/push acquire git themselves.
+            # If an upload holds git, skip the pull instead of waiting with active held.
             try:
                 fd = live.enter_context(self.lock("active", nonblocking=True))
             except BlockingIOError:
@@ -490,14 +537,16 @@ class AgySync:
             else:
                 if not already_pulled:
                     try:
-                        report(self.pull())
+                        report(self.pull(nonblocking=True))
+                    except BlockingIOError:
+                        report("sync is busy; starting with local sessions.")
                     except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
                         report(f"using local sessions ({exc})")
                 fcntl.flock(fd, fcntl.LOCK_SH)
 
-            # Start detached watcher before agy. It survives Kitty tab close (SIGHUP).
-            reader, writer = os.pipe()
-            cleanup.callback(os.close, writer)
+            # Only the wrapper and watcher hold sync descriptors, never AGY or its helpers.
+            control, watcher_control = socket.socketpair()
+            cleanup.enter_context(control)
             env = {
                 **os.environ,
                 "ANTIGRAVITY_CLI_DIR": str(self.data_dir),
@@ -509,17 +558,19 @@ class AgySync:
                 log_fd = os.open(self.exit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 try:
                     watcher = subprocess.Popen(
-                        [sys.executable, str(Path(__file__).resolve()), "_sync-on-exit"],
-                        stdin=reader,
+                        [sys.executable, str(Path(__file__).resolve()), "_sync-on-exit",
+                         str(watcher_control.fileno()), str(fd)],
+                        stdin=subprocess.DEVNULL,
                         stdout=log_fd,
                         stderr=log_fd,
+                        pass_fds=(watcher_control.fileno(), fd),
                         start_new_session=True,
                         env=env,
                     )
                 finally:
                     os.close(log_fd)
             finally:
-                os.close(reader)
+                watcher_control.close()
 
             child = None
             closing = None
@@ -537,26 +588,46 @@ class AgySync:
             if closing is not None:
                 return 128 + closing
 
-            # agy inherits both the shared active lock FD and pipe writer FD.
-            with subprocess.Popen(cmd, pass_fds=(fd, writer)) as child:
+            with subprocess.Popen(cmd) as child:
+                if hasattr(os, "pidfd_open"):
+                    with contextlib.suppress(OSError):
+                        pidfd = os.pidfd_open(child.pid)
+                        try:
+                            socket.send_fds(control, [b"P"], [pidfd])
+                        finally:
+                            os.close(pidfd)
                 if closing is not None:
                     sig_to_send, closing = closing, None
                     forward_signal(sig_to_send, None)
                 status = child.wait()
             child = None
+            live.close()  # Release the wrapper's shared lock before signaling exit.
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                control.sendall(b"D")
 
         if closing is None:
             report("Syncing Antigravity sessions on exit...")
-            rc = watcher.wait()
-            if rc != 0:
-                report(f"automatic sync failed; see {self.exit_log} or retry `async push`.")
+            try:
+                rc = watcher.wait(timeout=EXIT_WAIT)
+            except subprocess.TimeoutExpired:
+                report(f"sync continuing in the background; see {self.exit_log}.")
+            else:
+                if rc == EXIT_DEFERRED:
+                    report("another wrapped agy session is open; deferring push.")
+                elif rc != 0:
+                    report(f"automatic sync failed; see {self.exit_log} or retry `async push`.")
+                else:
+                    report("Antigravity session sync finished.")
         return status if status >= 0 else 128 - status
 
     def pull_best_effort(self) -> None:
         if not self.gitdir.exists() or os.environ.get("AGYSYNC_DISABLE"):
             return
         try:
-            report(self.pull())
+            with self.lock("active", nonblocking=True):
+                report(self.pull(nonblocking=True))
+        except BlockingIOError:
+            report("another session or sync is active; using local sessions.")
         except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             report(f"using local sessions ({exc})")
 
@@ -564,8 +635,7 @@ class AgySync:
         if not self.gitdir.exists() or os.environ.get("AGYSYNC_DISABLE"):
             return
         try:
-            with self.lock("active", nonblocking=True):
-                report(self.push())
+            report(self.push(require_idle=True))
         except BlockingIOError:
             report("another wrapped agy session is open; deferring push.")
         except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
@@ -706,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if raw and raw[0] == "_sync-on-exit":
-        return sync.sync_on_exit()
+        return sync.sync_on_exit(*(int(fd) for fd in raw[1:]))
     if raw and raw[0] == "_launch-agy":
         return launch_agy(sync, raw[1:])
     if raw and raw[0] == "_launch-aresume":
@@ -731,15 +801,19 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "status":
             print(sync.status())
         elif args.action == "pull":
-            report(sync.pull())
+            with sync.lock("active", nonblocking=True):
+                report(sync.pull(nonblocking=True))
         elif args.action == "push":
-            report(sync.push(args.message))
+            report(sync.push(args.message, require_idle=True))
         elif args.action == "archive-sync":
             sync.verify_repo()
             with sync.lock("git"):
                 sync.sync_archive_branch([s.session_id for s in sync.human_sessions()], push=True)
             report("Synced archive flags.")
         return 0
+    except BlockingIOError:
+        report("another session or sync is active; retry after it finishes.")
+        return 1
     except (SyncError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         report(str(exc))
         return 1

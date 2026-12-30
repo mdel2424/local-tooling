@@ -70,7 +70,7 @@ The [pi-context-bridge](../skills/pi-context-bridge/SKILL.md) skill lets you ask
 
 Unlike Pi's plain-text JSONL logs, Antigravity stores each conversation as a SQLite database (`~/.gemini/antigravity-cli/conversations/<id>.db`) alongside live caches and WAL files. `async` never initializes Git inside `~/.gemini/antigravity-cli/`. Instead, it maintains an isolated staging repo at `~/.local/share/agysync/repo` that:
 - Snapshots only **human interactive** conversation DBs via SQLite's online backup API (skipping files over 95 MiB, locked DBs, internal subagents, `/tmp`, and Pi-delegated sessions).
-- Pulls before opening `agy` / `agy -c` / `xresume`, and pushes when the last wrapped `agy` exits — whether you quit directly (`/exit`, `Ctrl+C` twice) or close a Kitty tab/window (handled by a detached SIGHUP-safe watcher logged to `~/.local/share/agysync/terminal-close.log`).
+- Pulls before opening `agy` / `agy -c` / `xresume` when sync is idle. The last wrapped `agy` pushes on `/exit` or Kitty tab/window close. A slow push continues in the background instead of holding the terminal; see `~/.local/share/agysync/terminal-close.log`. A failed push is retried on the next exit or with `async push` when AGY is closed.
 - Syncs a lightweight `index.json` and merges missing/newer entries into `cache/conversation_metadata.json` on pull.
 - Syncs reversible `aresume` archive flags on a separate `aresume-archive` branch (mirroring `psync`'s `presume-archive`).
 

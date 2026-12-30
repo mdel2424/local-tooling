@@ -318,8 +318,14 @@ class AresumeTests(unittest.TestCase):
         (laptop.data_dir / "cache" / "conversation_metadata.json").write_text(json.dumps(meta))
         self.mod.archive_state(laptop.archive_db, change=(human_id, True))
 
-        push_msg = laptop.push("Initial test sync")
-        self.assertIn("Pushed 1", push_msg)
+        hook = remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o700)
+        with self.assertRaises(async_mod.SyncError):
+            laptop.push("Initial test sync")
+        self.assertEqual(laptop.git("status", "--porcelain").stdout, b"")
+        hook.unlink()
+        self.assertEqual(laptop.push(), "Pushed previously saved commits.")
         self.assertTrue((laptop.repo_dir / "conversations" / f"{human_id}.db").is_file())
         self.assertFalse((laptop.repo_dir / "conversations" / f"{worker_id}.db").exists())
 
@@ -338,6 +344,15 @@ class AresumeTests(unittest.TestCase):
         desktop_sessions = self.mod.load_sessions(desktop.data_dir)
         self.assertEqual([s.session_id for s in desktop_sessions], [human_id])
         self.assertEqual(self.mod.archive_state(desktop.archive_db), {human_id})
+
+    def test_git_timeout_stops_a_stalled_subprocess(self):
+        async_mod = load_async_module()
+        sync = async_mod.AgySync(self.data, self.tmp, self.tmp / "state", self.db, self.mod)
+        sync.git("init", "-b", "main")
+        with mock.patch.object(async_mod, "GIT_TIMEOUT", .2):
+            with self.assertRaisesRegex(async_mod.SyncError, "git -c timed out"):
+                sync.git("-c", "alias.stalled=!exec sleep 60", "stalled")
+        self.assertEqual(sync.git("status", "--porcelain").stdout, b"")
 
     def test_agy_title_formats_idle_working_session_and_cwd(self):
         title_script = ROOT / "bin" / "agy-title.py"
@@ -368,6 +383,20 @@ class AresumeTests(unittest.TestCase):
         )
 
     def test_launch_with_worker_pushes_after_kitty_tab_close_sighup(self):
+        self.check_worker_exit("hup")
+
+    def test_normal_exit_ignores_daemon_fds_and_does_not_wait_for_slow_upload(self):
+        self.check_worker_exit("normal")
+
+    def test_only_last_wrapped_session_pushes(self):
+        self.check_worker_exit("multiple")
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "needs Linux pidfds")
+    def test_worker_waits_for_agy_after_wrapper_is_killed(self):
+        self.check_worker_exit("kill-wrapper")
+
+    def check_worker_exit(self, mode):
+        import fcntl
         import signal
         import sqlite3
         import time
@@ -392,21 +421,32 @@ class AresumeTests(unittest.TestCase):
         bin_dir = self.tmp / "hup-bin"
         bin_dir.mkdir()
         ready_file = self.tmp / "fake-agy-ready"
+        exit_file = self.tmp / "quit"
+        allow_upload = self.tmp / "allow-upload"
+        uploading = self.tmp / "uploading"
+        if mode == "normal":
+            import shlex
+            hook = remote / "hooks" / "pre-receive"
+            hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(uploading))}\n"
+                            f"while [ ! -f {shlex.quote(str(allow_upload))} ]; do sleep .05; done\n")
+            hook.chmod(0o700)
+            self.addCleanup(allow_upload.touch)
         cid = "cccccccc-3333-3333-3333-333333333333"
         fake_agy = bin_dir / "agy"
         fake_agy.write_text(f"""#!{sys.executable}
-import json, os, signal, sqlite3, sys, time
+import json, os, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 data = Path(os.environ["ANTIGRAVITY_CLI_DIR"])
 cid = {cid!r}
-ready = Path({str(ready_file)!r})
+ready = Path(os.environ.get("FIXTURE_READY", {str(ready_file)!r}))
+quit_file = Path(os.environ.get("FIXTURE_QUIT", {str(exit_file)!r}))
 
 def on_hup(_sig, _frame):
     db_file = data / "conversations" / f"{{cid}}.db"
     conn = sqlite3.connect(db_file)
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("CREATE TABLE turns (msg TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS turns (msg TEXT)")
     conn.execute("INSERT INTO turns VALUES ('saved-on-tab-close')")
     conn.commit()
     conn.close()
@@ -428,9 +468,11 @@ def on_hup(_sig, _frame):
     sys.exit(0)
 
 signal.signal(signal.SIGHUP, on_hup)
-ready.write_text("ready")
-while True:
-    time.sleep(0.1)
+daemon = subprocess.Popen(["sleep", "30"], start_new_session=True, close_fds=False) if {mode == "normal"!r} else None
+ready.write_text(f"{{os.getpid()}} {{daemon.pid if daemon else 0}}")
+while not quit_file.exists():
+    time.sleep(0.03)
+on_hup(None, None)
 """)
         fake_agy.chmod(0o700)
 
@@ -454,7 +496,10 @@ while True:
             "sys.stdin.isatty = sys.stdout.isatty = lambda: True\n"
             "sys.exit(mod.launch_agy(s, []))\n"
         )
-        proc = subprocess.Popen([sys.executable, "-c", runner], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env.pop("AGYSYNC_DISABLE", None)
+        with (base / "launcher.log").open("w") as out:
+            proc = subprocess.Popen([sys.executable, "-c", runner], env=env, stdout=out, stderr=out)
+
         def stop_wrapper():
             if proc.poll() is None:
                 proc.kill()
@@ -464,13 +509,60 @@ while True:
         while not ready_file.exists() and proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(ready_file.exists(), "fake agy never became ready")
+        child_pid, daemon_pid = map(int, ready_file.read_text().split())
 
-        # Simulate closing the Kitty tab (SIGHUP to wrapper).
-        proc.send_signal(signal.SIGHUP)
+        def stop_fixture_processes():
+            for pid in (child_pid, daemon_pid):
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        self.addCleanup(stop_fixture_processes)
+
+        lock_path = state / "active.lock"
+        if mode == "hup":
+            proc.send_signal(signal.SIGHUP)
+        elif mode == "multiple":
+            ready2, exit2 = base / "ready2", base / "quit2"
+            with (base / "launcher2.log").open("w") as out:
+                proc2 = subprocess.Popen([sys.executable, "-c", runner], stdout=out, stderr=out,
+                                         env={**env, "FIXTURE_READY": str(ready2), "FIXTURE_QUIT": str(exit2)})
+
+            def stop_second_wrapper():
+                exit2.touch()
+                if proc2.poll() is None:
+                    proc2.wait(timeout=5)
+            self.addCleanup(stop_second_wrapper)
+            deadline = time.monotonic() + 4
+            while not ready2.exists() and proc2.poll() is None and time.monotonic() < deadline:
+                time.sleep(.03)
+            self.assertTrue(ready2.exists())
+            exit_file.touch()
+            self.assertEqual(proc.wait(timeout=4), 0)
+            self.assertIn("deferring push", (base / "launcher.log").read_text())
+            self.assertFalse((repo / "index.json").exists())
+            exit2.touch()
+            self.assertEqual(proc2.wait(timeout=4), 0)
+        elif mode == "kill-wrapper":
+            proc.kill()
+            proc.wait(timeout=5)
+            with lock_path.open("rb") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse((base / "repo" / "index.json").exists())
+            exit_file.touch()
+        else:
+            exit_file.touch()
+            self.assertEqual(proc.wait(timeout=4), 0)
+            self.assertIn("sync continuing in the background", (base / "launcher.log").read_text())
+            self.assertTrue(uploading.exists(), "daemon kept sync from starting")
+            os.kill(daemon_pid, 0)  # Clipboard-like helper is still alive.
+            with lock_path.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            allow_upload.touch()
         proc.wait(timeout=5)
 
-        # Wait for the detached _sync-on-exit worker to finish pushing and release active.lock.
-        import fcntl
+        # Wait for the detached watcher to finish pushing.
         pushed_db = False
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
@@ -482,13 +574,6 @@ while True:
                 pushed_db = True
                 break
             time.sleep(0.1)
-        lock_path = state / "active.lock"
-        if lock_path.exists():
-            fd = os.open(lock_path, os.O_RDWR)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            finally:
-                os.close(fd)
         self.assertTrue(pushed_db, f"detached worker did not push after SIGHUP; log={(state / 'terminal-close.log').read_text() if (state / 'terminal-close.log').exists() else 'missing'}")
 
     @unittest.skipUnless(shutil.which("kitty"), "needs kitty installed")
