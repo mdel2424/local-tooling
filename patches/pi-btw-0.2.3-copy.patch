@@ -1,0 +1,332 @@
+diff --git a/src/index.ts b/src/index.ts
+index e085bc7..dbefae0 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -117,8 +117,15 @@ export default function btw(pi: ExtensionAPI) {
+           theme,
+           keybindings,
+           title: ctx.model?.id ?? "no model",
+           state,
++          copyOnSelect: pi.getSettings().fullscreenCopyOnSelect ?? true,
++          onOpenLink: (url) => {
++            if (!/^(https?:\/\/|mailto:)/i.test(url)) return;
++            const opener = process.platform === "darwin" ? "open" :
++              process.platform === "win32" ? "explorer.exe" : "xdg-open";
++            void pi.exec(opener, [url]).catch(() => {});
++          },
+           onAsk: (question) => void ask(question),
+           onEscape: () => {
+             if (state.busy) void side?.abort();
+             else done();
+diff --git a/src/overlay.ts b/src/overlay.ts
+index 8032461..f4b4653 100644
+--- a/src/overlay.ts
++++ b/src/overlay.ts
+@@ -1,9 +1,12 @@
+ import type { AssistantMessage } from "@earendil-works/pi-ai";
+-import { getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
++import { copyToClipboard, getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
+ import {
++  getOsc8LinkAtColumn,
+   Input,
+   Markdown,
++  sliceByColumn,
++  stripTerminalSequences,
+   truncateToWidth,
+   visibleWidth,
+   wrapTextWithAnsi,
+   type Component,
+@@ -22,18 +25,27 @@ interface OverlayOptions {
+   theme: Theme;
+   keybindings: KeybindingsManager;
+   title: string;
+   state: BtwState;
++  copyOnSelect: boolean;
++  onOpenLink: (url: string) => void;
+   onAsk: (question: string) => void;
+   onEscape: () => void;
+ }
+
++type Line = { text: string; display: string; inset: number };
++type Point = { row: number; col: number };
++const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
++const line = (text: string, inset = 0, display = text): Line => ({ text, inset, display });
++
+ export function createOverlay({
+   tui,
+   theme,
+   keybindings,
+   title,
+   state,
++  copyOnSelect,
++  onOpenLink,
+   onAsk,
+   onEscape,
+ }: OverlayOptions): Component & Focusable {
+   const input = new Input();
+@@ -44,8 +56,72 @@ export function createOverlay({
+   let lineCount = 0;
+   let thumbTop = 0;
+   let thumbHeight = 1;
+   let dragOffset: number | undefined;
++  let rows: Line[] = [];
++  let layoutWidth: number | undefined;
++  let anchor: Point | undefined;
++  let focus: Point | undefined;
++  let selecting = false;
++  let pressedLink: string | undefined;
++  let copyStatus = "";
++
++  function selectionColumns(row: number): [number, number] | undefined {
++    if (!anchor || !focus || (anchor.row === focus.row && anchor.col === focus.col)) return;
++    const forward = anchor.row < focus.row || (anchor.row === focus.row && anchor.col < focus.col);
++    const [start, end] = forward ? [anchor, focus] : [focus, anchor];
++    if (row < start.row || row > end.row) return;
++    const { text, inset } = rows[row]!;
++    const plain = stripTerminalSequences(text).trimEnd();
++    const width = visibleWidth(plain);
++    function boundary(col: number, after: boolean): number {
++      const cell = col - inset;
++      if (cell < 0) return 0;
++      if (cell >= width) return width;
++      // Include the whole grapheme even if the pointer hits its second cell.
++      let offset = 0;
++      for (const { segment } of graphemes.segment(plain)) {
++        const next = offset + visibleWidth(segment);
++        if (cell < next) return after ? next : offset;
++        offset = next;
++      }
++      return width;
++    }
++    return [row === start.row ? boundary(start.col, false) : 0,
++            row === end.row ? boundary(end.col, true) : width];
++  }
++
++  function selectedText(): string {
++    if (!anchor || !focus) return "";
++    const result: string[] = [];
++    for (let row = Math.min(anchor.row, focus.row); row <= Math.max(anchor.row, focus.row); row++) {
++      const columns = selectionColumns(row);
++      if (columns) {
++        const [start, end] = columns;
++        result.push(stripTerminalSequences(sliceByColumn(rows[row]!.text, start, end - start, true)));
++      }
++    }
++    return result.join("\n").replace(/^\n+|\n+$/g, "");
++  }
++
++  async function copy(text?: string): Promise<void> {
++    const last = state.thread.at(-1);
++    text ??= selectedText() || state.pending?.text || (last ? answerText(last.answer) : "");
++    try {
++      if (text) await copyToClipboard(text);
++      copyStatus = text ? "Copied" : "Nothing to copy";
++    } catch {
++      copyStatus = "Copy failed";
++    }
++    tui.requestRender();
++  }
++
++  function point(x: number, y: number, width: number): Point {
++    const last = Math.min(rows.length, scrollTop + page) - 1;
++    if (y < 1) return { row: scrollTop, col: -1 };
++    if (y > page || scrollTop + y - 1 > last) return { row: last, col: width - 4 };
++    return { row: scrollTop + y - 1, col: Math.max(-1, Math.min(x - 2, width - 4)) };
++  }
+
+   function scrollTo(top: number): void {
+     const maxScroll = Math.max(0, lineCount - page);
+     scrollTop = Math.max(0, Math.min(maxScroll, top));
+@@ -60,8 +136,13 @@ export function createOverlay({
+   }
+
+   input.onSubmit = (value) => {
+     const question = value.trim();
++    if (question === "/copy") {
++      input.setValue("");
++      void copy();
++      return;
++    }
+     if (!question || state.busy) return;
+     input.setValue("");
+     followEnd = true;
+     onAsk(question);
+@@ -77,46 +158,46 @@ export function createOverlay({
+     }
+     return rendered.render(width);
+   }
+
+-  function question(text: string, width: number): string[] {
+-    return wrapTextWithAnsi(theme.fg("userMessageText", text), width - 2).map((line) =>
+-      theme.bg("userMessageBg", ` ${line}${" ".repeat(width - 2 - visibleWidth(line))} `),
++  function question(text: string, width: number): Line[] {
++    return wrapTextWithAnsi(theme.fg("userMessageText", text), Math.max(1, width - 2)).map((part) =>
++      line(part, 1, theme.bg("userMessageBg", ` ${part}${" ".repeat(Math.max(0, width - 2 - visibleWidth(part)))} `)),
+     );
+   }
+
+-  function answer(lines: readonly string[]): string[] {
+-    return lines.map((line) => theme.fg("borderAccent", "▎ ") + line);
++  function answer(lines: readonly string[]): Line[] {
++    return lines.map((part) => line(part, 2, theme.fg("borderAccent", "▎ ") + part));
+   }
+
+   function tool({ name, detail, status }: ToolRow, width: number): string {
+     const line = `${theme.fg(TOOL_COLORS[status], TOOL_ICONS[status])} ${theme.fg("toolTitle", name)} ${theme.fg("dim", detail)}`;
+     return truncateToWidth(line, width, "…");
+   }
+
+-  function transcript(width: number): string[] {
+-    const lines: string[] = [];
++  function transcript(width: number): Line[] {
++    const lines: Line[] = [];
+     for (const exchange of state.thread) {
+       lines.push(
+         ...question(exchange.question, width),
+-        "",
+-        ...answer(markdown(exchange.answer, width - 2)),
+-        "",
++        line(""),
++        ...answer(markdown(exchange.answer, Math.max(1, width - 2))),
++        line(""),
+       );
+     }
+
+     const { pending } = state;
+     if (pending != null) {
+       lines.push(
+         ...question(pending.question, width),
+-        "",
+-        ...pending.tools.map((row) => tool(row, width)),
++        line(""),
++        ...pending.tools.map((row) => line(tool(row, width))),
+       );
+       if (pending.text)
+-        lines.push(...new Markdown(pending.text, 0, 0, getMarkdownTheme()).render(width));
++        lines.push(...new Markdown(pending.text, 0, 0, getMarkdownTheme()).render(width).map((part) => line(part)));
+       if (pending.error != null)
+-        lines.push(...wrapTextWithAnsi(theme.fg("error", pending.error), width));
+-      if (state.busy) lines.push("", theme.fg("dim", "answering… esc to stop"));
++        lines.push(...wrapTextWithAnsi(theme.fg("error", pending.error), width).map((part) => line(part)));
++      if (state.busy) lines.push(line(""), line(theme.fg("dim", "answering… esc to stop")));
+     }
+
+     if (lines.length > 0) return lines;
+     return wrapTextWithAnsi(
+@@ -124,9 +205,20 @@ export function createOverlay({
+         "dim",
+         "Ask a side question. The main conversation is included as context. When you close, you can keep this thread or inject a summary into the main chat.",
+       ),
+       width,
+-    );
++    ).map((part) => line(part));
++  }
++
++  function highlighted(entry: Line, index: number): string {
++    const columns = selectionColumns(index);
++    if (!columns || columns[0] === columns[1]) return entry.display;
++    const start = columns[0] + entry.inset;
++    const end = columns[1] + entry.inset;
++    const before = sliceByColumn(entry.display, 0, start, true);
++    const selected = sliceByColumn(entry.display, start, end - start, true);
++    const after = sliceByColumn(entry.display, end, visibleWidth(entry.display) - end, true);
++    return before + "\x1b[0m" + theme.inverse(stripTerminalSequences(selected)) + after;
+   }
+
+   function row(content: string, width: number, right = border("│")): string {
+     const fitted = truncateToWidth(content, width, "");
+@@ -162,15 +254,27 @@ export function createOverlay({
+       const height = Math.max(1, Math.floor(tui.terminal.rows * 0.8) - 4);
+       page = height;
+
+       const lines = transcript(content);
++      // A reflow or streamed update can change the text at a saved row.
++      if (anchor && focus) {
++        const start = Math.min(anchor.row, focus.row);
++        const end = Math.max(anchor.row, focus.row);
++        if (layoutWidth !== width || end >= lines.length || lines.slice(start, end + 1).some((entry, i) =>
++          entry.text !== rows[start + i]?.text || entry.inset !== rows[start + i]?.inset)) {
++          anchor = focus = undefined;
++          pressedLink = undefined;
++        }
++      }
++      rows = lines;
++      layoutWidth = width;
+       lineCount = lines.length;
+       const maxScroll = Math.max(0, lineCount - height);
+       scrollTop = followEnd ? maxScroll : Math.min(scrollTop, maxScroll);
+       thumbHeight = Math.max(1, Math.floor((height * height) / Math.max(height, lineCount)));
+       thumbTop = maxScroll > 0 ? Math.round((scrollTop / maxScroll) * (height - thumbHeight)) : 0;
+       const end = Math.min(lineCount, scrollTop + height);
+-      const visible = lines.slice(scrollTop, end);
++      const visible = lines.slice(scrollTop, end).map((entry, i) => highlighted(entry, scrollTop + i));
+       while (visible.length < height) visible.push("");
+       const position = maxScroll > 0 ? ` ${scrollTop + 1}-${end}/${lineCount} ` : "";
+
+       return [
+@@ -190,17 +294,22 @@ export function createOverlay({
+           "└",
+           "┘",
+           theme.fg(
+             "dim",
+-            ` enter ask · esc close · ${tui.mode === "fullscreen" ? "wheel/↑↓" : "↑↓"} scroll `,
++            ` enter ask · esc close · /copy · ${tui.mode === "fullscreen" ? "wheel/↑↓" : "↑↓"} scroll `,
+           ),
+-          theme.fg("dim", position),
++          copyStatus ? theme.fg("accent", ` ${copyStatus} `) : theme.fg("dim", position),
+           inner,
+         ),
+       ];
+     },
+
+     handleInput(data) {
++      copyStatus = "";
++      if (keybindings.matches(data, "app.message.copy")) {
++        void copy();
++        return;
++      }
+       if (keybindings.matches(data, "tui.select.cancel")) {
+         onEscape();
+         return;
+       }
+@@ -213,8 +322,9 @@ export function createOverlay({
+     },
+
+     handleMouse(event) {
+       if (event.type === "wheel") {
++        copyStatus = "";
+         scrollTo(scrollTop + (event.wheelDelta ?? 0));
+         return { handled: true };
+       }
+       if (dragOffset != null) {
+@@ -239,8 +349,30 @@ export function createOverlay({
+         dragOffset = thumb ? event.y - 1 - thumbTop : Math.floor(thumbHeight / 2);
+         if (!thumb) dragThumb(event.y, dragOffset);
+         return { handled: true, capture: true };
+       }
++      if (event.type === "press" && event.button === "left") {
++        anchor = focus = undefined;
++        copyStatus = "";
++        if (event.y >= 1 && event.y <= page && rows[scrollTop + event.y - 1]) {
++          anchor = focus = point(event.x, event.y, event.width);
++          pressedLink = getOsc8LinkAtColumn(rows[anchor.row]!.display, anchor.col);
++          selecting = true;
++        }
++        return { handled: true, capture: true };
++      }
++      if (selecting && (event.type === "drag" || event.type === "release")) {
++        if (anchor) focus = point(event.x, event.y, event.width);
++        if (event.type === "drag") pressedLink = undefined;
++        if (event.type === "release") {
++          selecting = false;
++          const text = selectedText();
++          if (text && copyOnSelect) void copy(text);
++          else if (!text && pressedLink) onOpenLink(pressedLink);
++          pressedLink = undefined;
++        }
++        return { handled: true, render: true };
++      }
+       return undefined;
+     },
+
+     invalidate() {

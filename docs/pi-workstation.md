@@ -65,13 +65,13 @@ Fresh installs use the terminal's typing cursor and leave terminal progress off.
 
 ## `/btw` side conversations
 
-`/btw` is a separate Pi package, not installed by `apply-pi.py`. To match this workstation, check `pi list` and install the pinned package if it is missing:
+`/btw` is optional. Check `pi list` and install the pinned package if it is missing:
 
 ```sh
 pi install npm:@luxass/pi-btw@0.2.3
 ```
 
-Start Pi or run `/reload`, then try `/btw <question>`.
+Run `python3 scripts/apply-pi.py --apply` to patch the installed package, then restart Pi or run `/reload`. In `/btw`, drag across text to select it; fullscreen copy-on-select follows your Pi setting. Type `/copy` and press Enter (or use your usual copy shortcut) to copy the selection or, with no selection, the latest side reply as Markdown.
 
 ## Deepgram dictation
 

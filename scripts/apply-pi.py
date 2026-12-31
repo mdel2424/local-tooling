@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,6 +100,35 @@ class Installer:
 
         self.add(path, write)
 
+    def patch_btw(self):
+        package = self.agent / "npm/node_modules/@luxass/pi-btw"
+        metadata = package / "package.json"
+        if not metadata.is_file():
+            return  # /btw is optional.
+        try:
+            version = json.loads(metadata.read_text()).get("version")
+        except (OSError, ValueError, AttributeError):
+            self.report("conflict", package, "could not read package version")
+            return
+        if version != "0.2.3":
+            self.report("kept", package, f"clipboard patch applies only to 0.2.3, not {version}")
+            return
+
+        patch = ROOT / "patches/pi-btw-0.2.3-copy.patch"
+
+        def apply(*args):
+            return subprocess.run(["git", "apply", *args, str(patch)], cwd=package, capture_output=True)
+
+        if apply("--check", "--reverse").returncode == 0:
+            self.report("ok", package, "popup clipboard patch")
+        elif apply("--check").returncode != 0:
+            self.report("conflict", package, "popup clipboard patch does not apply; existing files kept")
+        elif self.mode == "apply" and apply().returncode != 0:
+            self.report("conflict", package, "could not install popup clipboard patch")
+        else:
+            self.report({"apply": "installed", "dry-run": "plan", "check": "missing"}[self.mode],
+                        package, "popup clipboard patch")
+
     def retire_link(self, path, source):
         if path.is_symlink() and path.resolve() == source.resolve():
             self.add(path, path.unlink)
@@ -162,6 +192,7 @@ class Installer:
         self.link(ROOT / "skills/document-workflows", agent / "skills/document-workflows")
         for extension in ("pi-workflow.ts", "quota-status.ts", "session-summary.ts", "transcript-view.ts", "reading-view.ts", "hex-dictation-status.ts", "work-plan.ts", "project-push.ts", "turn-finished-ping.ts"):
             self.link(ROOT / "pi" / extension, agent / "extensions" / extension)
+        self.patch_btw()
         self.link(ROOT / "pi/graphite.json", agent / "themes/graphite.json")
         self.link(ROOT / "pi/review.md", agent / "prompts/review.md")
         self.link(ROOT / "tools/psync", local_bin / "pi", replace=agent / "bin/pi")
